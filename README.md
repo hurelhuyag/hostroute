@@ -7,6 +7,15 @@ protocol header and no backend changes.
 
 The only configuration is the mapping file. It reloads on change without dropping anything.
 
+## Why hostroute exists
+
+I started hostroute because IPv4 addresses became expensive in my country. My multi-tenant hosting gave every
+tenant its own IP, and that no longer made sense, so I redesigned it around shared IPs with tenants told apart by
+domain. Non-browser services can use any port, but browsers expect 80 and 443, so every tenant has to share those
+two ports. hostroute does the sharing. It looks only at the domain each connection asks for and hands the
+connection, untouched, to that tenant's own server, which still sees the visitor's real IP as if it had an address
+of its own.
+
 ## Mapping file
 
 `/etc/hostroute/mappings` (override with `-f FILE`), one backend per line:
