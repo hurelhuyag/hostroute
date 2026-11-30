@@ -1,7 +1,7 @@
 [Unit]
 Description=hostroute: TCP/UDP passthrough routed by TLS SNI and HTTP Host
 After=network-online.target nftables.service
-Wants=network-online.target
+Wants=network-online.target hostroute-check.timer
 
 [Service]
 # The routing helper changes host nftables and policy routes, so it alone runs as root ("+").

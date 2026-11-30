@@ -3,6 +3,7 @@ macro_rules! log {
 }
 pub(crate) use log;
 
+mod certcheck;
 mod cli;
 mod config;
 #[cfg(feature = "leak-check")]
@@ -41,6 +42,7 @@ usage:
   hostroute add    [-f FILE] DOMAIN[,DOMAIN...] IP [HTTP_PORT TLS_PORT]
   hostroute remove [-f FILE] DOMAIN[,DOMAIN...] [IP [HTTP_PORT TLS_PORT]]
   hostroute ls     [-f FILE]
+  hostroute check  [-f FILE]
 
 FILE (default /etc/hostroute/mappings) holds one backend per line:
   example.com,www.example.com   10.0.50.2
@@ -48,6 +50,8 @@ FILE (default /etc/hostroute/mappings) holds one backend per line:
 Ports are the backend's plain HTTP and TLS ports, 80 and 443 when omitted; QUIC uses the TLS port.
 A domain may be `*.example.com` (any subdomain) or `*` (everything else, and clients that send no name).
 `add` and `remove` edit FILE atomically; the running proxy picks the change up by itself.
+`check` connects to every backend's TLS port as a browser would and reports certificates that cover names mapped
+to other backends (browsers would send those names' requests there); it exits with status 1 if it finds any.
 
 `run` takes its settings from CONFIG (default /etc/hostroute/hostroute.conf; all settings are optional, and
 without the file it runs on defaults): the mappings path, the listeners (plain HTTP on tcp [::]:80, TLS on
@@ -87,12 +91,13 @@ fn main() {
         "add" if rest.len() >= 2 => cli::add(&file, rest),
         "remove" if !rest.is_empty() => cli::remove(&file, rest),
         "ls" if rest.is_empty() => cli::list(&file),
+        "check" if rest.is_empty() => certcheck::run(&file),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             return;
         }
         "run" => usage_error("`run` takes only -c CONFIG; listeners and limits are set in the config file"),
-        "add" | "remove" | "ls" => usage_error(&format!("wrong arguments for `{command}`")),
+        "add" | "remove" | "ls" | "check" => usage_error(&format!("wrong arguments for `{command}`")),
         _ => usage_error(&format!("unknown command `{command}`")),
     };
     match result {

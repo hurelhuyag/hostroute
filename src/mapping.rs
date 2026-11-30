@@ -163,21 +163,35 @@ impl Table {
     /// `host` must already be lowercase. Most specific match wins: exact name, then the longest `*.suffix`,
     /// then `*`.
     pub fn lookup(&self, host: Option<&str>, proto: Proto) -> Option<SocketAddr> {
-        let target = host
-            .and_then(|h| {
-                self.exact.get(h).or_else(|| {
-                    let mut rest = h;
-                    while let Some((_, tail)) = rest.split_once('.') {
-                        if let Some(t) = self.wild.get(tail) {
-                            return Some(t);
-                        }
-                        rest = tail;
-                    }
-                    None
-                })
-            })
-            .or(self.fallback.as_ref())?;
+        let target = host.and_then(|h| self.named(h)).or(self.fallback.as_ref())?;
         Some(target.addr(proto))
+    }
+
+    /// Like `lookup`, but only by name: the `*` fallback does not count.
+    pub fn lookup_named(&self, host: &str, proto: Proto) -> Option<SocketAddr> {
+        self.named(host).map(|t| t.addr(proto))
+    }
+
+    fn named(&self, h: &str) -> Option<&Target> {
+        self.exact.get(h).or_else(|| {
+            let mut rest = h;
+            while let Some((_, tail)) = rest.split_once('.') {
+                if let Some(t) = self.wild.get(tail) {
+                    return Some(t);
+                }
+                rest = tail;
+            }
+            None
+        })
+    }
+
+    /// Every mapped name and where it goes: exact names as they are, wildcards as `*.suffix`, without `*`.
+    pub fn names(&self, proto: Proto) -> Vec<(String, SocketAddr)> {
+        let exact = self.exact.iter().map(|(n, t)| (n.clone(), t.addr(proto)));
+        let wild = self.wild.iter().map(|(s, t)| (format!("*.{s}"), t.addr(proto)));
+        let mut names: Vec<_> = exact.chain(wild).collect();
+        names.sort();
+        names
     }
 }
 

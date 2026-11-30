@@ -31,6 +31,21 @@ in_client $CURL http://nope.example.test/ > /dev/null && fail "unknown Host is r
 check "ipv6 transparent" "peer=2001:db8:1::2 backend=2001:db8:2::5:80" \
     in_client curl -sg --max-time 10 --resolve 'v6.example.test:80:[2001:db8:1::1]' http://v6.example.test/
 
+# Certificate check: every test backend presents one certificate for *.example.test, i.e. one certificate shared
+# by backends 10.10.0.5, 10.10.0.6 and 2001:db8:2::5.
+start=$(date +%s%N)
+out=$($BIN check -f "$MAP" 2>&1)
+rc=$?
+ms=$((($(date +%s%N) - start) / 1000000))
+echo "$out" | grep -q "unsupported config: same TLS certificate (sha256 [0-9A-F:]*…, for \*.example.test, example.test) on different backends: .*www.example.test → 10.10.0.5:443; api.example.test → 10.10.0.6:8443; v6.example.test → \[2001:db8:2::5\]:443\." \
+    && [ $rc = 1 ] && pass "check reports a certificate shared across backends (7 names in ${ms} ms)" \
+    || { fail "check reports a certificate shared across backends (exit $rc)"; echo "$out"; }
+echo "$out" | grep -q "cannot check halfclose.example.test at 10.10.0.7:7443" \
+    && pass "check names a backend it could not read" || fail "check names a backend it could not read"
+printf 'www.example.test,api2.example.test 10.10.0.5\n' > /tmp/sni/one-backend
+check "a certificate on one backend only passes" "checked 2 names on 1 backends: no certificate covers names of more than one backend" \
+    sh -c "$BIN check -f /tmp/sni/one-backend 2>&1 | tail -1 | sed 's/^hostroute: //'"
+
 # Half-close: each direction ends on its own, and a FIN never overtakes data still in flight.
 check "half-close: client FIN with its first bytes, reply after EOF" "ok" in_client $HC A 1000
 check "half-close: 50 MB then FIN, backend gets every byte before EOF" "ok" in_client $HC A 50000000

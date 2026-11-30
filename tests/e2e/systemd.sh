@@ -4,6 +4,7 @@
 NETWORK_ONLY=1
 . /work/tests/e2e/setup.sh
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=test -days 1 \
+    -addext 'subjectAltName=DNS:example.test,DNS:*.example.test' \
     -keyout /tmp/sni/key.pem -out /tmp/sni/cert.pem 2> /dev/null
 ip netns exec backend python3 /work/tests/e2e/backend.py /tmp/sni/cert.pem /tmp/sni/key.pem > /tmp/sni/backend.log 2>&1 &
 sh /work/contrib/hostroute-routing.sh down # the unit must set routing up itself
@@ -11,6 +12,8 @@ sh /work/contrib/hostroute-routing.sh down # the unit must set routing up itself
 install -Dm755 /work/target/release/hostroute /usr/bin/hostroute
 install -Dm755 /work/contrib/hostroute-routing.sh /usr/libexec/hostroute/hostroute-routing.sh
 install -Dm644 /work/contrib/hostroute.service /usr/lib/systemd/system/hostroute.service
+install -Dm644 /work/contrib/hostroute-check.service /usr/lib/systemd/system/hostroute-check.service
+install -Dm644 /work/contrib/hostroute-check.timer /usr/lib/systemd/system/hostroute-check.timer
 install -Dm644 /work/packaging/mappings /etc/hostroute/mappings
 install -Dm644 /work/packaging/hostroute.conf /etc/hostroute/hostroute.conf
 hostroute add www.example.test,quic.example.test 10.10.0.5 > /dev/null
@@ -42,9 +45,18 @@ systemctl reload hostroute
 sleep 0.5
 check "systemctl reload re-reads the mappings" "$((before + 1))" sh -c "journalctl -u hostroute | grep -c 'reloaded 3 mappings'"
 
+# The certificate check: started with the service, sandboxed without capabilities. Both backends now present the
+# one test certificate (*.example.test), so it must report it and fail.
+check "certificate check timer runs with the service" "active" systemctl is-active hostroute-check.timer
+systemctl start hostroute-check.service 2> /dev/null # fails by design here: the finding
+check "certificate check fails on a certificate shared across backends" "failed" systemctl is-active hostroute-check
+journalctl -u hostroute-check --no-pager | grep -q "unsupported config: same TLS certificate (sha256 .*) on different backends: .*www.example.test → 10.10.0.5:443; api.example.test → 10.10.0.6:8443" \
+    && pass "certificate check logs the shared certificate" || { fail "certificate check logs the shared certificate"; journalctl -u hostroute-check --no-pager | tail -5; }
+
 systemctl stop hostroute
 check "service stops" "inactive" systemctl is-active hostroute
 check "routing removed by ExecStopPost" "0" sh -c "nft list tables | grep -c 'inet hostroute'"
+check "certificate check timer stops with the service" "inactive" systemctl is-active hostroute-check.timer
 
 echo "--- systemd-analyze security (lower is better)"
 systemd-analyze security hostroute --no-pager 2> /dev/null | tail -1

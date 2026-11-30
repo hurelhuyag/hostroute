@@ -254,6 +254,31 @@ Setup, reproducible with `tests/bench/run.sh` (`PROXY_CORES`, `ROUNDS`, `DURATIO
 - **Caveat:** the laptop ran a desktop session and other work during the runs, so treat differences under ~10% as
   noise.
 
+## Certificate check
+
+`hostroute check` connects to every mapped name's backend the way a browser does (the name as SNI), reads the
+certificate it presents, and reports the configurations that let browsers send one backend's requests to another
+(see connection reuse under [Limits](#limits)):
+
+```
+hostroute: unsupported config: same TLS certificate (sha256 22:16:6A:8E:E2:13:B3:E2…, for *.example.test,
+  example.test) on different backends: example.test, www.example.test → 10.10.0.5:443; api.example.test →
+  10.10.0.6:8443. Browsers may reuse one connection for all of these names and send their requests, cookies
+  included, to the wrong backend; serve a shared certificate from one backend only, and map all its names there
+hostroute: unsupported config: the certificate 10.0.50.2:443 presents for a.com (sha256 …) also covers b.com →
+  10.0.50.3:443. Browsers may send those names' requests, cookies included, to 10.0.50.2:443; give it a certificate
+  covering only names mapped to it
+hostroute: cannot check new.example.com at 10.0.50.7:443: no certificate presented (no TLS server there, or the
+  handshake failed)
+hostroute: checked 12 names on 5 backends (1 could not be checked): 2 unsupported configs
+```
+
+It exits with status 1 when it finds a problem. It only reports, never blocks: a backend that is down or renewing
+its certificate must not cut off a working tenant. The packaged `hostroute-check.timer` runs it a minute after the
+service starts and then hourly, as an unprivileged sandboxed job; read it with `journalctl -u hostroute-check`, and
+a finding leaves `hostroute-check.service` failed for monitoring. It needs the `openssl` command, and costs one TLS
+handshake per mapped name (about 2 s for 200 names). The proxy itself never runs it.
+
 ## Limits
 
 - QUIC connection migration (the client changing IP or port mid-connection) is not followed. The client falls
@@ -264,7 +289,9 @@ Setup, reproducible with `tests/bench/run.sh` (`PROXY_CORES`, `ROUNDS`, `DURATIO
   another name. Over HTTP/2 and HTTP/3 they do (connection coalescing), when the name resolves to the same IP,
   which every tenant here shares, and the certificate the backend presented also covers it: a wildcard or a
   certificate listing several tenants' names. Those requests then reach the backend of the connection's first
-  name. So give each backend a certificate covering only the names mapped to it, and have backends answer
+  name. So give each backend a certificate covering only the names mapped to it; to share one certificate across
+  tenants, serve it from one backend, map all its names there, and forward from that backend. `hostroute check`
+  verifies this (see [Certificate check](#certificate-check)). As a second line of defense, have backends answer
   `421 Misdirected Request` for hosts they don't serve: the browser then retries on a new connection, which the
   proxy routes correctly. With nginx, a catch-all server does both:
 

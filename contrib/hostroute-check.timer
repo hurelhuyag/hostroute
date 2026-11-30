@@ -1,0 +1,8 @@
+[Unit]
+Description=hostroute: hourly backend certificate check
+# Started by hostroute.service (Wants=) and stopped with it.
+PartOf=hostroute.service
+
+[Timer]
+OnActiveSec=1min
+OnUnitActiveSec=1h

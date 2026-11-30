@@ -1,0 +1,32 @@
+[Unit]
+Description=hostroute: check backend TLS certificates for names of other backends
+Documentation=file:///usr/share/doc/hostroute/README.md
+After=hostroute.service
+
+[Service]
+# Reports each problem as an "unsupported config:" line and exits with status 1, so the unit shows as failed.
+Type=oneshot
+ExecStart=/usr/bin/hostroute check
+# Reads the mapping file and opens TLS connections to the backends; needs no capabilities at all.
+DynamicUser=yes
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077

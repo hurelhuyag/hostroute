@@ -40,6 +40,14 @@ contents:
     dst: /usr/lib/systemd/system/hostroute.service
     file_info:
       mode: 0644
+  - src: contrib/hostroute-check.service
+    dst: /usr/lib/systemd/system/hostroute-check.service
+    file_info:
+      mode: 0644
+  - src: contrib/hostroute-check.timer
+    dst: /usr/lib/systemd/system/hostroute-check.timer
+    file_info:
+      mode: 0644
   # Kept across upgrades and on removal: it is the user's data.
   - src: packaging/mappings
     dst: /etc/hostroute/mappings
