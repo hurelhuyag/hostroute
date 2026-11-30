@@ -1,5 +1,9 @@
 # hostroute
 
+[![CI](https://github.com/hurelhuyag/hostroute/actions/workflows/ci.yml/badge.svg)](https://github.com/hurelhuyag/hostroute/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/hurelhuyag/hostroute)](https://github.com/hurelhuyag/hostroute/releases)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+
 A Linux-only TCP/UDP passthrough proxy. It looks at the first bytes of each connection only to pick a backend:
 the TLS SNI, the plain-HTTP `Host` header, or the SNI inside a QUIC Initial packet. After that it moves bytes
 without reading or changing them. Backends see the client's real IP address, as if behind NAT, with no PROXY
