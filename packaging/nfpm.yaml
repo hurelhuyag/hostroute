@@ -1,6 +1,6 @@
 # Builds the .deb and .rpm from a release binary. Expects stage/hostroute and stage/THIRD-PARTY-LICENSES
 # (nfpm does not expand variables in paths) and in the environment:
-#   VERSION, NFPM_ARCH (amd64|arm64), MAINTAINER, HOMEPAGE, LICENSE
+#   VERSION, NFPM_ARCH (amd64|arm64), MAINTAINER, HOMEPAGE
 name: hostroute
 arch: ${NFPM_ARCH}
 platform: linux
@@ -9,7 +9,7 @@ section: net
 priority: optional
 maintainer: ${MAINTAINER}
 homepage: ${HOMEPAGE}
-license: ${LICENSE}
+license: Apache-2.0
 description: |
   TCP/UDP passthrough proxy routed by TLS SNI, HTTP Host and QUIC SNI.
   Backends see the client's real IP (transparent mode); the only configuration

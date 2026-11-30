@@ -68,13 +68,12 @@ jobs:
           HOMEPAGE: ${{ github.server_url }}/${{ github.repository }}
         run: |
           export VERSION=${GITHUB_REF_NAME#v}
-          export LICENSE=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].license')
           mkdir -p stage
           cp target/${{ matrix.target }}/release/hostroute stage/
           .github/scripts/third-party-licenses.sh > stage/THIRD-PARTY-LICENSES
           for format in deb rpm; do
             docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" -w /src \
-              -e VERSION -e NFPM_ARCH -e MAINTAINER -e HOMEPAGE -e LICENSE \
+              -e VERSION -e NFPM_ARCH -e MAINTAINER -e HOMEPAGE \
               goreleaser/nfpm:${{ env.NFPM_VERSION }} package --config packaging/nfpm.yaml --packager $format --target dist/
           done
       - uses: actions/upload-artifact@v4
