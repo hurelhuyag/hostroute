@@ -1,0 +1,23 @@
+[Unit]
+Description=hostroute: TCP/UDP passthrough routed by TLS SNI and HTTP Host
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+ExecStartPre=+/usr/libexec/hostroute/hostroute-routing.sh up
+ExecStart=/usr/bin/hostroute run
+ExecReload=/bin/kill -HUP $MAINPID
+ExecStopPost=+/usr/libexec/hostroute/hostroute-routing.sh down
+# SIGTERM: stop accepting, let open connections finish. Whatever is still open after the timeout is cut.
+TimeoutStopSec=60
+Restart=on-failure
+LimitNOFILE=1048576
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

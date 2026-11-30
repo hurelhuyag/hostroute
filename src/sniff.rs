@@ -1,0 +1,285 @@
+//! Finds the destination name in the first bytes of a TCP stream: TLS SNI or the HTTP/1.x Host header.
+
+use crate::mapping::{Proto, valid_name};
+
+/// Upper bound on bytes buffered before routing (a post-quantum ClientHello is ~2 KB).
+pub const MAX: usize = 32 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Sniff {
+    Incomplete,
+    Invalid,
+    /// Name `None`: well-formed but carries no name (route to the `*` fallback).
+    Found(Proto, Option<String>),
+}
+
+pub fn detect(buf: &[u8]) -> Sniff {
+    match buf.first() {
+        None => Sniff::Incomplete,
+        Some(0x16) => tls(buf),
+        Some(_) => http(buf),
+    }
+}
+
+fn tls(buf: &[u8]) -> Sniff {
+    // The ClientHello may span several records; join their payloads only when it actually does.
+    let mut joined = Vec::new();
+    let mut rest = buf;
+    loop {
+        if rest.len() < 5 {
+            return Sniff::Incomplete;
+        }
+        let len = u16::from_be_bytes([rest[3], rest[4]]) as usize;
+        if rest[0] != 0x16 || rest[1] != 3 || len == 0 || len > 16384 {
+            return Sniff::Invalid;
+        }
+        let Some(fragment) = rest.get(5..5 + len) else { return Sniff::Incomplete };
+        rest = &rest[5 + len..];
+        if joined.is_empty() && complete(fragment) {
+            return found(client_hello(fragment));
+        }
+        joined.extend_from_slice(fragment);
+        if complete(&joined) {
+            return found(client_hello(&joined));
+        }
+    }
+}
+
+fn complete(handshake: &[u8]) -> bool {
+    handshake.len() >= 4 && handshake.len() >= 4 + u24(&handshake[1..4])
+}
+
+fn u24(b: &[u8]) -> usize {
+    (b[0] as usize) << 16 | (b[1] as usize) << 8 | b[2] as usize
+}
+
+fn found(sni: Option<Option<String>>) -> Sniff {
+    sni.map_or(Sniff::Invalid, |name| Sniff::Found(Proto::Tls, name))
+}
+
+/// Extracts the server_name from a complete handshake message (4-byte header included).
+/// Outer `None`: malformed; inner `None`: no usable name.
+pub fn client_hello(msg: &[u8]) -> Option<Option<String>> {
+    if msg.len() < 4 || msg[0] != 1 {
+        return None;
+    }
+    let mut r = Reader(msg.get(4..4 + u24(&msg[1..4]))?);
+    r.take(2 + 32)?; // legacy_version, random
+    let n = r.u8()? as usize;
+    r.take(n)?; // session id
+    let n = r.u16()? as usize;
+    r.take(n)?; // cipher suites
+    let n = r.u8()? as usize;
+    r.take(n)?; // compression methods
+    if r.is_empty() {
+        return Some(None);
+    }
+    let n = r.u16()? as usize;
+    let mut ext = Reader(r.take(n)?);
+    while !ext.is_empty() {
+        let ty = ext.u16()?;
+        let n = ext.u16()? as usize;
+        let data = ext.take(n)?;
+        if ty != 0 {
+            continue;
+        }
+        let mut sni = Reader(data);
+        let n = sni.u16()? as usize;
+        let mut list = Reader(sni.take(n)?);
+        while !list.is_empty() {
+            let name_type = list.u8()?;
+            let n = list.u16()? as usize;
+            let name = list.take(n)?;
+            if name_type == 0 {
+                return Some(hostname(name));
+            }
+        }
+        return Some(None);
+    }
+    Some(None)
+}
+
+fn hostname(raw: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(raw).ok()?;
+    let s = s.strip_suffix('.').unwrap_or(s);
+    valid_name(s).then(|| s.to_ascii_lowercase())
+}
+
+fn http(buf: &[u8]) -> Sniff {
+    let start = buf.iter().position(|&b| b != b'\r' && b != b'\n').unwrap_or(buf.len());
+    let mut rest = &buf[start..];
+    match rest.first() {
+        None => return Sniff::Incomplete,
+        Some(b) if !b.is_ascii_uppercase() => return Sniff::Invalid,
+        _ => {}
+    }
+    let mut request_line = true;
+    loop {
+        let Some(nl) = rest.iter().position(|&b| b == b'\n') else { return Sniff::Incomplete };
+        let line = rest[..nl].strip_suffix(b"\r").unwrap_or(&rest[..nl]);
+        rest = &rest[nl + 1..];
+        if request_line {
+            if !line.windows(6).any(|w| w == b" HTTP/") {
+                return Sniff::Invalid;
+            }
+            request_line = false;
+        } else if line.is_empty() {
+            return Sniff::Found(Proto::Http, None);
+        } else if line.len() >= 5 && line[..5].eq_ignore_ascii_case(b"host:") {
+            return Sniff::Found(Proto::Http, host_header(line[5..].trim_ascii()));
+        }
+    }
+}
+
+fn host_header(value: &[u8]) -> Option<String> {
+    let host = if value.first() == Some(&b'[') {
+        &value[1..value.iter().position(|&b| b == b']')?]
+    } else {
+        value.split(|&b| b == b':').next()?
+    };
+    let s = std::str::from_utf8(host).ok()?.to_ascii_lowercase();
+    if s.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some(s);
+    }
+    hostname(s.as_bytes())
+}
+
+pub struct Reader<'a>(pub &'a [u8]);
+
+impl<'a> Reader<'a> {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (head, tail) = self.0.split_at(n);
+        self.0 = tail;
+        Some(head)
+    }
+
+    pub fn u8(&mut self) -> Option<u8> {
+        self.take(1).map(|b| b[0])
+    }
+
+    pub fn u16(&mut self) -> Option<u16> {
+        self.take(2).map(|b| u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    pub fn u32(&mut self) -> Option<u32> {
+        self.take(4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// QUIC variable-length integer (RFC 9000 section 16).
+    pub fn varint(&mut self) -> Option<u64> {
+        let first = self.u8()?;
+        let mut v = (first & 0x3f) as u64;
+        for _ in 1..1usize << (first >> 6) {
+            v = v << 8 | self.u8()? as u64;
+        }
+        Some(v)
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// A minimal TLS 1.3 ClientHello handshake message (header included) carrying `sni`.
+    pub fn client_hello_msg(sni: Option<&str>, padding: usize) -> Vec<u8> {
+        let mut body = vec![3, 3];
+        body.extend([7u8; 32]);
+        body.push(0);
+        body.extend([0, 2, 0x13, 0x01, 1, 0]);
+        let mut ext = Vec::new();
+        ext.extend([0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]); // supported_versions
+        if let Some(name) = sni {
+            let n = name.len() as u16;
+            ext.extend([0, 0]);
+            ext.extend((n + 5).to_be_bytes());
+            ext.extend((n + 3).to_be_bytes());
+            ext.push(0);
+            ext.extend(n.to_be_bytes());
+            ext.extend(name.as_bytes());
+        }
+        ext.extend([0x00, 0x15]); // padding extension, stands in for a large key share
+        ext.extend((padding as u16).to_be_bytes());
+        ext.extend(vec![0; padding]);
+        body.extend((ext.len() as u16).to_be_bytes());
+        body.extend(ext);
+        let mut msg = vec![1];
+        msg.extend(&(body.len() as u32).to_be_bytes()[1..]);
+        msg.extend(body);
+        msg
+    }
+
+    pub fn records(msg: &[u8], size: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for chunk in msg.chunks(size) {
+            out.extend([0x16, 3, 1]);
+            out.extend((chunk.len() as u16).to_be_bytes());
+            out.extend(chunk);
+        }
+        out
+    }
+
+    #[test]
+    fn tls_single_record() {
+        let buf = records(&client_hello_msg(Some("Www.Example.COM."), 1800), 16384);
+        assert_eq!(detect(&buf), Sniff::Found(Proto::Tls, Some("www.example.com".into())));
+        for cut in [1, 4, 5, 100, buf.len() - 1] {
+            assert_eq!(detect(&buf[..cut]), Sniff::Incomplete, "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn tls_split_records() {
+        let buf = records(&client_hello_msg(Some("a.example.com"), 3000), 1000);
+        assert_eq!(detect(&buf), Sniff::Found(Proto::Tls, Some("a.example.com".into())));
+        assert_eq!(detect(&buf[..1500]), Sniff::Incomplete);
+    }
+
+    #[test]
+    fn tls_without_sni() {
+        let buf = records(&client_hello_msg(None, 0), 16384);
+        assert_eq!(detect(&buf), Sniff::Found(Proto::Tls, None));
+    }
+
+    #[test]
+    fn tls_garbage() {
+        assert_eq!(detect(&[0x16, 3, 1, 0, 5, 2, 0, 0, 1, 0]), Sniff::Invalid);
+        assert_eq!(detect(&[0x16, 9, 9, 0, 5]), Sniff::Invalid);
+    }
+
+    #[test]
+    fn http_host() {
+        assert_eq!(
+            detect(b"GET / HTTP/1.1\r\nUser-Agent: x\r\nHOST:  Example.com:8080 \r\n\r\n"),
+            Sniff::Found(Proto::Http, Some("example.com".into()))
+        );
+        assert_eq!(
+            detect(b"\r\nPOST /a HTTP/1.1\nHost: b.example.com\n\n"),
+            Sniff::Found(Proto::Http, Some("b.example.com".into()))
+        );
+        assert_eq!(
+            detect(b"GET / HTTP/1.1\r\nHost: [2001:db8::1]:80\r\n\r\n"),
+            Sniff::Found(Proto::Http, Some("2001:db8::1".into()))
+        );
+        assert_eq!(detect(b"GET / HTTP/1.0\r\n\r\n"), Sniff::Found(Proto::Http, None));
+        assert_eq!(detect(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), Sniff::Found(Proto::Http, None));
+    }
+
+    #[test]
+    fn http_incomplete_and_invalid() {
+        assert_eq!(detect(b"GET / HTTP/1.1\r\nHost: exa"), Sniff::Incomplete);
+        assert_eq!(detect(b"GET / HT"), Sniff::Incomplete);
+        assert_eq!(detect(b"SSH-2.0-OpenSSH\r\n"), Sniff::Invalid);
+        assert_eq!(detect(b"hello\r\n"), Sniff::Invalid);
+    }
+}

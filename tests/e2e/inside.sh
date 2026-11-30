@@ -1,0 +1,85 @@
+#!/bin/bash
+# Functional end-to-end tests, inside the privileged test container (see run.sh and setup.sh).
+MAPPINGS="# test mappings
+example.test, www.example.test   10.10.0.5
+api.example.test                 10.10.0.6 8080 8443
+*.wild.example.test   10.10.0.5
+quic.example.test     10.10.0.5
+v6.example.test       2001:db8:2::5"
+. /work/tests/e2e/setup.sh
+
+H="--resolve www.example.test:80:198.51.100.1 --resolve www.example.test:443:198.51.100.1"
+H="$H --resolve api.example.test:80:198.51.100.1 --resolve api.example.test:443:198.51.100.1"
+H="$H --resolve a.b.wild.example.test:443:198.51.100.1 --resolve nope.example.test:443:198.51.100.1"
+H="$H --resolve nope.example.test:80:198.51.100.1 --resolve example.test:443:198.51.100.1"
+CURL="curl -sk --max-time 20 $H"
+
+check "http routed by Host, backend sees client IP" "peer=198.51.100.2 backend=10.10.0.5:80" \
+    in_client $CURL http://www.example.test/
+check "tls routed by SNI, backend sees client IP" "peer=198.51.100.2 backend=10.10.0.5:443" \
+    in_client $CURL https://www.example.test/
+check "second domain on the same line" "peer=198.51.100.2 backend=10.10.0.5:443" in_client $CURL https://example.test/
+check "custom http port" "peer=198.51.100.2 backend=10.10.0.6:8080" in_client $CURL http://api.example.test/
+check "custom tls port" "peer=198.51.100.2 backend=10.10.0.6:8443" in_client $CURL https://api.example.test/
+check "wildcard" "peer=198.51.100.2 backend=10.10.0.5:443" in_client $CURL https://a.b.wild.example.test/
+in_client $CURL https://nope.example.test/ > /dev/null && fail "unknown SNI is refused" || pass "unknown SNI is refused"
+in_client $CURL http://nope.example.test/ > /dev/null && fail "unknown Host is refused" || pass "unknown Host is refused"
+check "ipv6 transparent" "peer=2001:db8:1::2 backend=2001:db8:2::5:80" \
+    in_client curl -sg --max-time 10 --resolve 'v6.example.test:80:[2001:db8:1::1]' http://v6.example.test/
+
+N=300000000
+check "300 MB download over tls (splice path)" "$(pattern_sha $N)" bash -c \
+    "ip netns exec client $CURL https://www.example.test/big?n=$N | python3 -c 'import sys,hashlib;d=sys.stdin.buffer.read();print(len(d),hashlib.sha256(d).hexdigest())'"
+head -c 200000000 /dev/urandom > /tmp/sni/upload
+check "200 MB upload over tls" "$(sha256sum < /tmp/sni/upload | cut -d' ' -f1)" \
+    in_client $CURL --data-binary @/tmp/sni/upload https://www.example.test/sha256
+
+ok=$(seq 400 | xargs -P 100 -I{} ip netns exec client $CURL https://www.example.test/ 2>/dev/null | grep -c "peer=198.51.100.2")
+[ "$ok" = 400 ] && pass "400 requests, 100 concurrent" || fail "400 requests, 100 concurrent: $ok succeeded"
+
+check "quic routed by SNI, backend sees client IP" "peer=198.51.100.2 backend=quic" \
+    in_client python3 /work/tests/e2e/quic_client.py 198.51.100.1 quic.example.test peer
+check "quic 20 MB transfer" "$(pattern_sha 20000000)" \
+    in_client python3 /work/tests/e2e/quic_client.py 198.51.100.1 quic.example.test "big 20000000"
+in_client python3 /work/tests/e2e/quic_client.py 198.51.100.1 nope.example.test peer > /dev/null 2>&1 \
+    && fail "quic unknown SNI is dropped" || pass "quic unknown SNI is dropped"
+
+# Hot reload while a slow download is running on the old mapping.
+in_client $CURL --limit-rate 4M -o /tmp/sni/slow https://www.example.test/big?n=20000000 &
+SLOW=$!
+sleep 1
+check "cli add updates existing" "updated: www.example.test 10.10.0.5 -> 10.10.0.6 8080 8443" \
+    $BIN add -f "$MAP" www.example.test 10.10.0.6 8080 8443
+sleep 0.5
+check "new connections use reloaded mapping" "peer=198.51.100.2 backend=10.10.0.6:8443" \
+    in_client $CURL https://www.example.test/
+wait $SLOW
+check "connection open across reload completes" "20000000" stat -c %s /tmp/sni/slow
+check "cli remove" "removed: api.example.test 10.10.0.6 8080 8443" $BIN remove -f "$MAP" api.example.test
+sleep 0.5
+in_client $CURL https://api.example.test/ > /dev/null && fail "removed mapping is refused" || pass "removed mapping is refused"
+echo "garbage line" >> "$MAP"
+sleep 0.5
+check "broken file keeps previous mapping" "peer=198.51.100.2 backend=10.10.0.6:8443" \
+    in_client $CURL https://www.example.test/
+grep -q "reload failed" /tmp/sni/proxy.log && pass "broken file is reported" || fail "broken file is reported"
+sed -i '$d' "$MAP"
+$BIN ls -f "$MAP"
+
+# Graceful stop: open connections finish, new ones are refused, process exits.
+in_client $CURL --limit-rate 4M -o /tmp/sni/slow https://www.example.test/big?n=12000000 &
+SLOW=$!
+sleep 1
+kill -TERM $PROXY
+sleep 0.3
+in_client $CURL https://www.example.test/ > /dev/null && fail "draining proxy refuses new connections" \
+    || pass "draining proxy refuses new connections"
+wait $SLOW
+check "connection open across shutdown completes" "12000000" stat -c %s /tmp/sni/slow
+# QUIC flows from the tests above count as finished after 30 s of silence while draining.
+for _ in $(seq 450); do kill -0 $PROXY 2>/dev/null || break; sleep 0.1; done
+kill -0 $PROXY 2>/dev/null && fail "proxy exits after draining" || pass "proxy exits after draining"
+
+echo "--- proxy log"
+cat /tmp/sni/proxy.log
+exit $FAILED

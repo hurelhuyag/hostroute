@@ -1,0 +1,22 @@
+[package]
+name = "hostroute"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Linux TCP/UDP passthrough proxy that routes by TLS SNI, HTTP Host and QUIC SNI, preserving the client IP"
+keywords = ["proxy", "sni", "quic", "tproxy", "load-balancer"]
+categories = ["network-programming", "command-line-utilities"]
+
+[dependencies]
+libc = "0.2.191"
+ring = "0.17.14"
+
+[features]
+# Test builds only: count live heap bytes and report them on SIGUSR1 (tests/e2e/torture.sh).
+leak-check = []
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+# A panicking worker must take the process down (and let systemd restart it), not leave a dead CPU behind.
+panic = "abort"

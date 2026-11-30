@@ -1,0 +1,326 @@
+//! UDP (QUIC): buffer a new flow's datagrams until its Initial packets reveal the SNI, then open one socket per
+//! flow towards the backend, sourced from the client's own ip:port. Client datagrams keep arriving on the shared
+//! listener (SO_REUSEPORT hashes each client's address to the same worker) and are matched to their flow in a hash
+//! table; replies leave through the listener with the address the client sent to as source. Datagrams are relayed
+//! unmodified, batched with GRO/GSO.
+//!
+//! The client side deliberately has no per-flow socket: thousands of sockets bound to the same local ip:port make
+//! every bind() scan all of them (measured 1.5 ms per new flow at 50k flows), under a kernel-wide lock.
+//!
+//! Source addresses are trivially spoofed and Initial keys are public, so anyone can make the proxy open a flow.
+//! Flow state is therefore bounded twice: per worker caps that evict the oldest entry, and a return-routability
+//! check. A new flow counts as unconfirmed, and lives only `UDP_UNCONFIRMED_TIMEOUT`, until the client sends a
+//! packet addressed to the connection ID the backend chose in its first reply, which a spoofer never sees.
+
+use std::cmp::Reverse;
+use std::net::{IpAddr, SocketAddr};
+use std::os::fd::RawFd;
+use std::time::Instant;
+
+use crate::mapping::Proto;
+use crate::quic::{self, Quic};
+use crate::sys::{self, Fd};
+use crate::worker::{
+    Entry, UDP_DRAIN_IDLE_TIMEOUT, UDP_IDLE_TIMEOUT, UDP_PENDING_TIMEOUT, UDP_UNCONFIRMED_TIMEOUT, Worker, token,
+};
+
+/// Datagrams held per flow while waiting for the rest of the ClientHello (real clients need one to three).
+pub const MAX_QUEUED: usize = 8;
+/// Flows per worker still waiting for their ClientHello. At the cap the oldest is evicted for a new one.
+pub const MAX_PENDING: usize = 1024;
+/// Established flows per worker not yet confirmed (one socket each). At the cap the oldest is evicted, so under a
+/// spoofed flood a real client still gets through as long as its handshake beats the eviction window.
+pub const MAX_UNCONFIRMED: usize = 2048;
+/// Consecutive receive errors (ICMP reports and the like) tolerated before yielding to the event loop.
+const MAX_ERRORS: usize = 8;
+
+/// Hash key of a flow: (client, local address it sent to), both unmapped.
+type Key = (SocketAddr, SocketAddr);
+
+pub struct Flow {
+    key: Key,
+    /// Where replies go out: the listener the flow arrived on, and the client and local addresses in that
+    /// socket's own family (v4-mapped on a dual-stack listener).
+    listener: RawFd,
+    reply_to: (SocketAddr, IpAddr),
+    last: Instant,
+    state: State,
+}
+
+enum State {
+    Pending { sniff: Box<quic::Initial>, queued: Vec<Vec<u8>> },
+    Up { backend: Fd, check: Check },
+}
+
+/// Return-routability of the client.
+#[derive(PartialEq, Eq)]
+enum Check {
+    /// Waiting for the backend's first long-header packet, which names the connection ID it chose.
+    AwaitReply,
+    /// Waiting for a client packet addressed to that ID (empty ID: any client packet after the reply).
+    AwaitCid(Vec<u8>),
+    Confirmed,
+}
+
+/// The connection ID a backend packet asks the client to use: the Source Connection ID of a long header
+/// (Initial, Handshake, Retry). Version negotiation and short headers say nothing.
+fn backend_cid(d: &[u8]) -> Option<&[u8]> {
+    if d.first()? & 0x80 == 0 || d.get(1..5)? == [0, 0, 0, 0] {
+        return None;
+    }
+    let dcid_len = *d.get(5)? as usize;
+    let scid_len = *d.get(6 + dcid_len)? as usize;
+    d.get(7 + dcid_len..7 + dcid_len + scid_len)
+}
+
+/// Whether a client packet is addressed to `cid`.
+fn addressed_to(d: &[u8], cid: &[u8]) -> bool {
+    match d.first() {
+        None => false,
+        Some(b) if b & 0x80 != 0 => {
+            d.get(5).is_some_and(|&n| n as usize == cid.len()) && d.get(6..6 + cid.len()) == Some(cid)
+        }
+        Some(_) => d.get(1..1 + cid.len()) == Some(cid),
+    }
+}
+
+impl Worker {
+    pub(crate) fn udp_listener_event(&mut self, idx: usize, generation: u32) {
+        let (lfd, port) = match self.slab.get_mut(idx, generation) {
+            Some(Entry::UdpListen(l)) => (l.fd.raw(), l.port),
+            _ => return,
+        };
+        let mut buf = std::mem::take(&mut self.buf);
+        let mut errors = 0;
+        while errors < MAX_ERRORS {
+            match sys::recv_dgram(lfd, &mut buf) {
+                Ok(None) => break,
+                Ok(Some(d)) => {
+                    errors = 0;
+                    let Some(dst) = d.dst else { continue };
+                    let key = (sys::unmap(d.src), sys::unmap(SocketAddr::new(dst, port)));
+                    let data = &buf[..d.len];
+                    // A GRO batch holds datagrams of one flow: an established flow takes it whole.
+                    if !self.udp_relay_up(key, data, d.seg) {
+                        for datagram in data.chunks(d.seg.max(1)) {
+                            self.udp_datagram(datagram, key, lfd, (d.src, dst));
+                        }
+                    }
+                }
+                Err(_) => errors += 1,
+            }
+        }
+        self.buf = buf;
+    }
+
+    /// Client -> backend for an established flow. False if the datagrams belong to no established flow.
+    fn udp_relay_up(&mut self, key: Key, data: &[u8], seg: usize) -> bool {
+        let Some(&(idx, generation)) = self.flows.get(&key) else { return false };
+        let Some(Entry::Udp(f)) = self.slab.get_mut(idx, generation) else { return false };
+        let State::Up { backend, check } = &mut f.state else { return false };
+        f.last = self.now;
+        let confirmed = match check {
+            Check::AwaitCid(cid) if cid.is_empty() || addressed_to(&data[..seg.min(data.len())], cid) => {
+                *check = Check::Confirmed;
+                true
+            }
+            _ => false,
+        };
+        let _ = sys::send_segments(backend.raw(), data, seg, None);
+        if confirmed {
+            self.unconfirmed_flows -= 1;
+            self.idle_timers.push(Reverse((self.now + UDP_IDLE_TIMEOUT, idx, generation)));
+        }
+        true
+    }
+
+    /// A datagram that starts a new flow or continues a pending one.
+    fn udp_datagram(&mut self, d: &[u8], key: Key, listener: RawFd, reply_to: (SocketAddr, IpAddr)) {
+        if let Some(&(idx, generation)) = self.flows.get(&key) {
+            let result = match self.slab.get_mut(idx, generation) {
+                Some(Entry::Udp(f)) => match &mut f.state {
+                    State::Up { .. } => return,
+                    State::Pending { queued, .. } if queued.len() >= MAX_QUEUED => Quic::Invalid,
+                    State::Pending { sniff, queued } => {
+                        f.last = self.now;
+                        queued.push(d.to_vec());
+                        sniff.feed(d)
+                    }
+                },
+                _ => {
+                    self.flows.remove(&key);
+                    return;
+                }
+            };
+            self.udp_progress(idx, generation, result);
+            return;
+        }
+        if self.draining || !quic::is_initial(d) {
+            return;
+        }
+        let mut sniff = Box::<quic::Initial>::default();
+        let result = sniff.feed(d);
+        if result == Quic::Invalid {
+            return;
+        }
+        while self.pending_flows >= MAX_PENDING {
+            let Some((_, old, old_gen)) = self.pending_timers.pop_front() else { break };
+            self.udp_pending_timeout(old, old_gen);
+        }
+        let state = State::Pending { sniff, queued: vec![d.to_vec()] };
+        let flow = Box::new(Flow { key, listener, reply_to, last: self.now, state });
+        let (idx, generation) = self.slab.insert(Entry::Udp(flow));
+        self.flows.insert(key, (idx, generation));
+        self.active += 1;
+        self.pending_flows += 1;
+        // Most flows resolve on their first datagram; only those still waiting for more need a timer.
+        if result == Quic::Need {
+            self.pending_timers.push_back((self.now + UDP_PENDING_TIMEOUT, idx, generation));
+            let slab = &self.slab;
+            Worker::compact(
+                &mut self.pending_timers,
+                MAX_PENDING,
+                |i, g| matches!(slab.get(i, g), Some(Entry::Udp(f)) if matches!(f.state, State::Pending { .. })),
+            );
+        }
+        self.udp_progress(idx, generation, result);
+    }
+
+    fn udp_progress(&mut self, idx: usize, generation: u32, result: Quic) {
+        match result {
+            Quic::Need => {}
+            Quic::Invalid => self.remove_flow(idx),
+            Quic::Found(host) => {
+                if self.establish(idx, generation, host.as_deref()).is_none() {
+                    self.remove_flow(idx);
+                }
+            }
+        }
+    }
+
+    fn establish(&mut self, idx: usize, generation: u32, host: Option<&str>) -> Option<()> {
+        let target = self.table.get().lookup(host, Proto::Tls)?;
+        while self.unconfirmed_flows >= MAX_UNCONFIRMED {
+            let Some((_, old, old_gen)) = self.unconfirmed_timers.pop_front() else { break };
+            self.udp_unconfirmed_timeout(old, old_gen);
+        }
+        let Some(Entry::Udp(f)) = self.slab.get_mut(idx, generation) else { return None };
+        let backend = sys::udp_flow_backend(f.key.0, target).ok()?;
+        self.ep.add(backend.raw(), sys::EV_R, token(idx, generation, 1)).ok()?;
+        if let State::Pending { queued, .. } = &f.state {
+            for d in queued {
+                let _ = sys::send(backend.raw(), d);
+            }
+        }
+        f.state = State::Up { backend, check: Check::AwaitReply };
+        self.pending_flows -= 1;
+        self.unconfirmed_flows += 1;
+        self.unconfirmed_timers.push_back((self.now + UDP_UNCONFIRMED_TIMEOUT, idx, generation));
+        let slab = &self.slab;
+        Worker::compact(
+            &mut self.unconfirmed_timers,
+            MAX_UNCONFIRMED,
+            |i, g| matches!(slab.get(i, g), Some(Entry::Udp(f)) if f.unconfirmed()),
+        );
+        Some(())
+    }
+
+    /// Backend -> client.
+    pub(crate) fn udp_flow_event(&mut self, idx: usize, generation: u32) {
+        let Some(Entry::Udp(f)) = self.slab.get_mut(idx, generation) else { return };
+        let State::Up { backend, check } = &mut f.state else { return };
+        let from = backend.raw();
+        let mut errors = 0;
+        let mut relayed = false;
+        while errors < MAX_ERRORS {
+            match sys::recv_dgram(from, &mut self.buf) {
+                Ok(None) => break,
+                Ok(Some(d)) if d.len == 0 => {}
+                Ok(Some(d)) => {
+                    errors = 0;
+                    relayed = true;
+                    if *check == Check::AwaitReply
+                        && let Some(cid) = backend_cid(&self.buf[..d.seg.min(d.len)])
+                    {
+                        *check = Check::AwaitCid(cid.to_vec());
+                    }
+                    let _ = sys::send_segments(f.listener, &self.buf[..d.len], d.seg, Some(f.reply_to));
+                }
+                Err(_) => errors += 1,
+            }
+        }
+        if relayed {
+            f.last = self.now;
+        }
+    }
+
+    pub(crate) fn udp_pending_timeout(&mut self, idx: usize, generation: u32) {
+        if let Some(Entry::Udp(f)) = self.slab.get_mut(idx, generation)
+            && matches!(f.state, State::Pending { .. })
+        {
+            self.remove_flow(idx);
+        }
+    }
+
+    pub(crate) fn udp_unconfirmed_timeout(&mut self, idx: usize, generation: u32) {
+        if let Some(Entry::Udp(f)) = self.slab.get_mut(idx, generation)
+            && f.unconfirmed()
+        {
+            self.remove_flow(idx);
+        }
+    }
+
+    pub(crate) fn udp_idle_timeout(&mut self, idx: usize, generation: u32) {
+        if let Some(Entry::Udp(f)) = self.slab.get_mut(idx, generation) {
+            let due = f.last + if self.draining { UDP_DRAIN_IDLE_TIMEOUT } else { UDP_IDLE_TIMEOUT };
+            if due <= self.now {
+                self.remove_flow(idx);
+            } else {
+                self.idle_timers.push(Reverse((due, idx, generation)));
+            }
+        }
+    }
+
+    fn remove_flow(&mut self, idx: usize) {
+        if let Some(Entry::Udp(f)) = self.slab.remove(idx) {
+            self.flows.remove(&f.key);
+            self.active -= 1;
+            match f.state {
+                State::Pending { .. } => self.pending_flows -= 1,
+                State::Up { check: Check::Confirmed, .. } => {}
+                State::Up { .. } => self.unconfirmed_flows -= 1,
+            }
+        }
+    }
+}
+
+impl Flow {
+    fn unconfirmed(&self) -> bool {
+        matches!(&self.state, State::Up { check, .. } if *check != Check::Confirmed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_id_check() {
+        // Backend Initial: DCID = client's SCID (4 bytes), SCID = backend's choice (8 bytes).
+        let mut reply = vec![0xc0, 0, 0, 0, 1, 4, 9, 9, 9, 9, 8];
+        reply.extend([1, 2, 3, 4, 5, 6, 7, 8, 0x00, 0x40, 0x10]);
+        let cid = backend_cid(&reply).unwrap();
+        assert_eq!(cid, [1, 2, 3, 4, 5, 6, 7, 8]);
+        // Client Handshake (long header) and 1-RTT (short header) packets addressed to it.
+        assert!(addressed_to(&[0xe0, 0, 0, 0, 1, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0], cid));
+        assert!(addressed_to(&[0x40, 1, 2, 3, 4, 5, 6, 7, 8, 0xaa], cid));
+        // A spoofer still using its own original DCID, or guessing wrong.
+        assert!(!addressed_to(&[0xc0, 0, 0, 0, 1, 8, 9, 9, 9, 9, 9, 9, 9, 9, 0], cid));
+        assert!(!addressed_to(&[0x40, 1, 2, 3, 4, 5, 6, 7, 9], cid));
+        assert!(!addressed_to(&[0x40, 1, 2], cid));
+        // Version negotiation and short headers from the backend name no ID.
+        assert_eq!(backend_cid(&[0x80, 0, 0, 0, 0, 4, 9, 9, 9, 9, 8, 1, 2, 3, 4, 5, 6, 7, 8]), None);
+        assert_eq!(backend_cid(&[0x40, 1, 2, 3]), None);
+        assert_eq!(backend_cid(&[0xc0, 0, 0, 0, 1, 30]), None);
+    }
+}

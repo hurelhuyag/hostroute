@@ -1,0 +1,59 @@
+# Builds the .deb and .rpm from a release binary. Expects stage/hostroute and stage/THIRD-PARTY-LICENSES
+# (nfpm does not expand variables in paths) and in the environment:
+#   VERSION, NFPM_ARCH (amd64|arm64), MAINTAINER, HOMEPAGE, LICENSE
+name: hostroute
+arch: ${NFPM_ARCH}
+platform: linux
+version: ${VERSION}
+section: net
+priority: optional
+maintainer: ${MAINTAINER}
+homepage: ${HOMEPAGE}
+license: ${LICENSE}
+description: |
+  TCP/UDP passthrough proxy routed by TLS SNI, HTTP Host and QUIC SNI.
+  Backends see the client's real IP (transparent mode); the only configuration
+  is a domain-to-backend mapping file, reloaded on change without downtime.
+
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.28)
+      - nftables
+      - iproute2
+  rpm:
+    depends:
+      - glibc >= 2.28
+      - nftables
+      - iproute
+
+contents:
+  - src: stage/hostroute
+    dst: /usr/bin/hostroute
+    file_info:
+      mode: 0755
+  - src: contrib/hostroute-routing.sh
+    dst: /usr/libexec/hostroute/hostroute-routing.sh
+    file_info:
+      mode: 0755
+  - src: contrib/hostroute.service
+    dst: /usr/lib/systemd/system/hostroute.service
+    file_info:
+      mode: 0644
+  # Kept across upgrades and on removal: it is the user's data.
+  - src: packaging/mappings
+    dst: /etc/hostroute/mappings
+    type: config|noreplace
+    file_info:
+      mode: 0644
+  - src: README.md
+    dst: /usr/share/doc/hostroute/README.md
+  - src: LICENSE
+    dst: /usr/share/doc/hostroute/LICENSE
+  - src: stage/THIRD-PARTY-LICENSES
+    dst: /usr/share/doc/hostroute/THIRD-PARTY-LICENSES
+
+scripts:
+  postinstall: packaging/postinstall.sh
+  preremove: packaging/preremove.sh
+  postremove: packaging/postremove.sh

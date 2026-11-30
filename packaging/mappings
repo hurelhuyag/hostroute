@@ -1,0 +1,10 @@
+# hostroute mappings: one backend per line, reloaded automatically on change.
+#
+#   DOMAIN[,DOMAIN...]                  IP           [HTTP_PORT TLS_PORT]
+#   example.com, www.example.com        10.0.50.2
+#   api.example.com                     10.0.50.3    8080 8443
+#   *.apps.example.com                  10.0.50.4
+#   *                                   10.0.50.9
+#
+# Ports default to 80 (plain HTTP) and 443 (TLS and QUIC). Edit with
+# `hostroute add` / `hostroute remove`, or by hand.

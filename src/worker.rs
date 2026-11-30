@@ -1,0 +1,241 @@
+//! One event loop per CPU. Each worker owns its listeners (SO_REUSEPORT), connections and flows;
+//! nothing is shared between workers except the mapping table.
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::io;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::mapping;
+use crate::slab::Slab;
+use crate::sys::{self, Epoll, Fd};
+use crate::tcp::Conn;
+use crate::udp::Flow;
+
+pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// Time a TCP client gets to send its ClientHello / request headers and for the backend to accept.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time a QUIC client gets to deliver its whole ClientHello.
+pub const UDP_PENDING_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time a new QUIC flow gets to prove its client receives the backend's packets (see udp.rs).
+pub const UDP_UNCONFIRMED_TIMEOUT: Duration = Duration::from_secs(10);
+/// UDP flows are dropped after this much silence; longer than any common QUIC idle timeout.
+/// (Shortened in leak-check test builds so the torture tests can watch flows of finished QUIC connections go.)
+pub const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(if cfg!(feature = "leak-check") { 15 } else { 300 });
+/// While draining, a flow this quiet is taken to be finished: QUIC's close is encrypted, so silence is all we see.
+pub const UDP_DRAIN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub struct Listener {
+    pub fd: Fd,
+    pub port: u16,
+}
+
+pub enum Entry {
+    TcpListen(Listener),
+    UdpListen(Listener),
+    Tcp(Box<Conn>),
+    Udp(Box<Flow>),
+    Wake(Fd),
+}
+
+/// Fixed-duration timeouts: pushed in deadline order, so a FIFO is already sorted.
+pub type Timers = VecDeque<(Instant, usize, u32)>;
+/// Idle checks get re-armed with varying deadlines, so they need real ordering.
+pub type IdleTimers = BinaryHeap<Reverse<(Instant, usize, u32)>>;
+
+pub struct Worker {
+    pub ep: Epoll,
+    pub slab: Slab<Entry>,
+    pub now: Instant,
+    pub table: mapping::Cached,
+    pub pipes: Vec<(Fd, Fd)>,
+    pub flows: HashMap<(SocketAddr, SocketAddr), (usize, u32)>,
+    pub buf: Vec<u8>,
+    pub handshake_timers: Timers,
+    pub pending_timers: Timers,
+    pub unconfirmed_timers: Timers,
+    pub idle_timers: IdleTimers,
+    listeners: Vec<usize>,
+    /// Open connections and flows; a draining worker exits when this reaches zero.
+    pub active: usize,
+    pub pending_flows: usize,
+    pub unconfirmed_flows: usize,
+    pub accept_retry: bool,
+    pub draining: bool,
+    pub last_warning: Option<Instant>,
+}
+
+/// epoll token: generation in the high half, slot index and side (0 = client, 1 = backend) in the low half.
+pub fn token(idx: usize, generation: u32, side: u64) -> u64 {
+    (generation as u64) << 32 | (idx as u64) << 1 | side
+}
+
+impl Worker {
+    pub fn new(tcp: Vec<Fd>, udp: Vec<Fd>, wake: Fd) -> io::Result<Worker> {
+        let mut w = Worker {
+            ep: Epoll::new()?,
+            slab: Slab::new(),
+            now: Instant::now(),
+            table: mapping::Cached::new(),
+            pipes: Vec::new(),
+            flows: HashMap::new(),
+            buf: vec![0; 65536],
+            handshake_timers: Timers::new(),
+            pending_timers: Timers::new(),
+            unconfirmed_timers: Timers::new(),
+            idle_timers: IdleTimers::new(),
+            listeners: Vec::new(),
+            active: 0,
+            pending_flows: 0,
+            unconfirmed_flows: 0,
+            accept_retry: false,
+            draining: false,
+            last_warning: None,
+        };
+        let listener = |fd: Fd| -> io::Result<Listener> { Ok(Listener { port: sys::local_port(fd.raw())?, fd }) };
+        let mut entries = Vec::new();
+        for fd in tcp {
+            entries.push(Entry::TcpListen(listener(fd)?));
+        }
+        for fd in udp {
+            entries.push(Entry::UdpListen(listener(fd)?));
+        }
+        for entry in entries {
+            let raw = match &entry {
+                Entry::TcpListen(l) | Entry::UdpListen(l) => l.fd.raw(),
+                _ => unreachable!(),
+            };
+            let (idx, generation) = w.slab.insert(entry);
+            w.ep.add(raw, sys::EV_R, token(idx, generation, 0))?;
+            w.listeners.push(idx);
+        }
+        let raw = wake.raw();
+        let (idx, generation) = w.slab.insert(Entry::Wake(wake));
+        w.ep.add(raw, sys::EV_R, token(idx, generation, 0))?;
+        Ok(w)
+    }
+
+    pub fn run(mut self) {
+        let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; 1024];
+        loop {
+            let timeout = if self.accept_retry { 50 } else { 1000 };
+            let n = self.ep.wait(&mut events, timeout);
+            self.now = Instant::now();
+            for ev in &events[..n] {
+                let (mask, tok) = (ev.events, ev.u64);
+                self.dispatch(tok, mask);
+            }
+            if std::mem::take(&mut self.accept_retry) {
+                self.retry_accept();
+            }
+            self.expire();
+            if self.draining && self.active == 0 {
+                return;
+            }
+        }
+    }
+
+    fn dispatch(&mut self, tok: u64, mask: u32) {
+        let idx = (tok as u32 >> 1) as usize;
+        let generation = (tok >> 32) as u32;
+        let side = tok & 1;
+        let kind = match self.slab.get_mut(idx, generation) {
+            None => return,
+            Some(Entry::Wake(fd)) => {
+                sys::eventfd_clear(fd.raw());
+                0
+            }
+            Some(Entry::TcpListen(_)) => 1,
+            Some(Entry::UdpListen(_)) => 2,
+            Some(Entry::Tcp(_)) => 3,
+            Some(Entry::Udp(_)) => 4,
+        };
+        match kind {
+            0 if SHUTDOWN.load(Ordering::Acquire) => self.drain(),
+            0 => {}
+            1 => self.accept(idx, generation),
+            2 => self.udp_listener_event(idx, generation),
+            3 => self.tcp_event(idx, generation, side, mask),
+            _ => self.udp_flow_event(idx, generation),
+        }
+    }
+
+    /// Stops accepting; connections and flows already open run until they end on their own.
+    /// TCP listeners close; UDP listeners stay open because existing QUIC flows still arrive through them (new
+    /// flows are refused while draining).
+    fn drain(&mut self) {
+        let slab = &mut self.slab;
+        self.listeners.retain(|&idx| {
+            if matches!(slab.get(idx, 0), Some(Entry::TcpListen(_))) {
+                slab.remove(idx);
+                return false;
+            }
+            true
+        });
+        self.draining = true;
+        for &(idx, generation) in self.flows.values() {
+            self.idle_timers.push(Reverse((self.now + UDP_DRAIN_IDLE_TIMEOUT, idx, generation)));
+        }
+    }
+
+    fn retry_accept(&mut self) {
+        for i in 0..self.listeners.len() {
+            let idx = self.listeners[i];
+            // Listeners never move or get replaced, so their generation is always 0.
+            self.accept(idx, 0);
+        }
+    }
+
+    /// Timer queues keep entries for connections and flows that ended early until those entries come due. At a
+    /// high enough rate of short-lived flows that is a lot of dead entries, so once a queue holds more than twice
+    /// as many entries as live members can exist, the dead ones are dropped and the memory returned.
+    pub fn compact(timers: &mut Timers, cap: usize, mut live: impl FnMut(usize, u32) -> bool) {
+        if timers.len() > 2 * cap + 64 {
+            timers.retain(|&(_, idx, generation)| live(idx, generation));
+            timers.shrink_to(2 * timers.len() + 64);
+        }
+    }
+
+    fn expire(&mut self) {
+        let now = self.now;
+        while let Some(&(at, idx, generation)) = self.handshake_timers.front() {
+            if at > now {
+                break;
+            }
+            self.handshake_timers.pop_front();
+            self.tcp_timeout(idx, generation);
+        }
+        while let Some(&(at, idx, generation)) = self.pending_timers.front() {
+            if at > now {
+                break;
+            }
+            self.pending_timers.pop_front();
+            self.udp_pending_timeout(idx, generation);
+        }
+        while let Some(&(at, idx, generation)) = self.unconfirmed_timers.front() {
+            if at > now {
+                break;
+            }
+            self.unconfirmed_timers.pop_front();
+            self.udp_unconfirmed_timeout(idx, generation);
+        }
+        while let Some(&Reverse((at, idx, generation))) = self.idle_timers.peek() {
+            if at > now {
+                break;
+            }
+            self.idle_timers.pop();
+            self.udp_idle_timeout(idx, generation);
+        }
+    }
+
+    /// Rate-limited warning for conditions that can repeat on every event (e.g. fd exhaustion).
+    pub fn warn(&mut self, msg: std::fmt::Arguments) {
+        if self.last_warning.is_none_or(|t| self.now.duration_since(t) >= Duration::from_secs(5)) {
+            self.last_warning = Some(self.now);
+            crate::log!("{msg}");
+        }
+    }
+}
