@@ -11,7 +11,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::fd::RawFd;
 
-use crate::mapping;
+use crate::mapping::{self, Proto};
 use crate::sniff::{self, Sniff};
 use crate::sys::{self, Epoll, Fd};
 use crate::worker::{Entry, HANDSHAKE_TIMEOUT, Worker, token};
@@ -61,10 +61,17 @@ enum Outcome {
 pub struct PipePool {
     free: Vec<(Fd, Fd)>,
     held: usize,
+    /// Tests only: behave as if no new pipe can be created (descriptor or pipe limits reached).
+    #[cfg(test)]
+    exhausted: bool,
 }
 
 impl PipePool {
     fn take(&mut self) -> io::Result<(Fd, Fd)> {
+        #[cfg(test)]
+        if self.exhausted && self.free.is_empty() {
+            return Err(io::Error::from_raw_os_error(libc::EMFILE));
+        }
         let pipe = match self.free.pop() {
             Some(pipe) => pipe,
             None => sys::pipe()?,
@@ -113,6 +120,8 @@ pub struct Conn {
     client: Fd,
     backend: Option<Fd>,
     phase: Phase,
+    /// The protocol of the listener it arrived on, the only one its first bytes may be.
+    proto: Proto,
     peer: SocketAddr,
     /// Bytes read while sniffing; replayed to the backend before splicing starts.
     buf: Vec<u8>,
@@ -125,6 +134,9 @@ pub struct Conn {
     /// The peer has closed or failed (EPOLLRDHUP/HUP/ERR seen): read on until EOF instead of trusting short reads.
     client_hup: bool,
     backend_hup: bool,
+    /// The peer's socket is closed or failed (EPOLLHUP/ERR: reset or timed out, not just a FIN).
+    client_gone: bool,
+    backend_gone: bool,
     /// Set when the backend could not be reached from the client's own address (address families differ).
     not_transparent: Option<SocketAddr>,
     up: Dir,
@@ -133,8 +145,8 @@ pub struct Conn {
 
 impl Worker {
     pub(crate) fn accept(&mut self, idx: usize, generation: u32) {
-        let lfd = match self.slab.get_mut(idx, generation) {
-            Some(Entry::TcpListen(l)) => l.fd.raw(),
+        let (lfd, proto) = match self.slab.get_mut(idx, generation) {
+            Some(Entry::TcpListen(l)) => (l.fd.raw(), l.proto),
             _ => return,
         };
         for _ in 0..ACCEPT_BUDGET {
@@ -162,6 +174,7 @@ impl Worker {
                 client,
                 backend: None,
                 phase: Phase::Sniff,
+                proto,
                 peer: sys::unmap(peer),
                 buf: Vec::new(),
                 reads: 0,
@@ -173,6 +186,8 @@ impl Worker {
                 backend_wr: false,
                 client_hup: false,
                 backend_hup: false,
+                client_gone: false,
+                backend_gone: false,
                 not_transparent: None,
                 up: Dir::default(),
                 down: Dir::default(),
@@ -186,9 +201,11 @@ impl Worker {
             self.tcp_conns += 1;
             self.handshake_timers.push_back((self.now + HANDSHAKE_TIMEOUT, cidx, cgen));
             let slab = &self.slab;
+            // Live entries can outnumber HANDSHAKE_COMPACT (a slowloris crowd); the threshold must stay above them,
+            // or every accept would rescan the whole queue.
             Worker::compact(
                 &mut self.handshake_timers,
-                HANDSHAKE_COMPACT,
+                HANDSHAKE_COMPACT.max(self.tcp_conns),
                 |i, g| matches!(slab.get(i, g), Some(Entry::Tcp(c)) if c.phase != Phase::Relay),
             );
             self.tcp_event(cidx, cgen, 0, 0);
@@ -202,14 +219,17 @@ impl Worker {
         let readable = mask & (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLHUP | libc::EPOLLERR) as u32 != 0;
         let writable = mask & (libc::EPOLLOUT | libc::EPOLLHUP | libc::EPOLLERR) as u32 != 0;
         let hup = mask & (libc::EPOLLRDHUP | libc::EPOLLHUP | libc::EPOLLERR) as u32 != 0;
+        let gone = mask & (libc::EPOLLHUP | libc::EPOLLERR) as u32 != 0;
         if side == 0 {
             c.client_rd |= readable;
             c.client_wr |= writable;
             c.client_hup |= hup;
+            c.client_gone |= gone;
         } else {
             c.backend_rd |= readable;
             c.backend_wr |= writable;
             c.backend_hup |= hup;
+            c.backend_gone |= gone;
         }
         let tok = token(idx, generation, 1);
         let (outcome, more) = drive(c, &self.ep, &mut self.table, &mut self.pipes, &mut self.buf, tok);
@@ -296,8 +316,13 @@ fn drive(
                 let up = pump(&mut c.up, client, backend, src, &mut c.backend_wr, pipes, scratch);
                 let src = (&mut c.backend_rd, c.backend_hup);
                 let down = pump(&mut c.down, backend, client, src, &mut c.client_wr, pipes, scratch);
+                // A side that already sent its FIN is never read again, so if it then resets, only a write to it
+                // would notice, and that may never come while the other side stays quiet (a long-poll, an idle
+                // WebSocket): the connection would be held open indefinitely. Pass the reset on at once.
+                let gone = (c.up.done && c.client_gone) || (c.down.done && c.backend_gone);
                 return match (up, down) {
                     (Ok(_), Ok(_)) if c.up.done && c.down.done => (Outcome::Close, false),
+                    (Ok(_), Ok(_)) if gone => (Outcome::Abort, false),
                     (Ok(a), Ok(b)) => (Outcome::Keep, a || b),
                     _ => (Outcome::Abort, false),
                 };
@@ -308,7 +333,7 @@ fn drive(
 
 fn sniff(c: &mut Conn, ep: &Epoll, table: &mut mapping::Cached, scratch: &mut [u8], btok: u64) -> Outcome {
     let (proto, host) = loop {
-        match sniff::detect(&c.buf) {
+        match sniff::detect(c.proto, &c.buf) {
             Sniff::Found(proto, host) => break (proto, host),
             Sniff::Invalid => return Outcome::Abort,
             Sniff::Incomplete if c.buf.len() >= sniff::MAX || c.reads >= MAX_SNIFF_READS => return Outcome::Abort,
@@ -430,7 +455,12 @@ fn pump(
                 Err(e) => return Err(e),
             }
         } else if !d.eof && *src_rd && d.parked.is_empty() && d.pending < PIPE_CAP && (d.bulk || d.pending > 0) {
-            let (_, pipe_w) = pipe_of(d, pool)?;
+            let Ok((_, pipe_w)) = pipe_of(d, pool) else {
+                // No pipe to be had (descriptor or pipe limits): keep copying through the worker's buffer instead of
+                // failing a connection that is already relaying. A missing pipe means nothing is queued in one.
+                d.bulk = false;
+                continue;
+            };
             match sys::splice(src, pipe_w, PIPE_CAP - d.pending) {
                 Ok(0) => {
                     d.eof = true;
@@ -475,11 +505,16 @@ mod tests {
     /// Relays `data` through `pump` into a destination that accepts only small amounts at a time, with pipes the
     /// kernel shrank to one page. Every byte must arrive in order, and every pipe back in the pool must be empty.
     fn relay_through_tiny_pipes(data: &[u8], chunk_read: usize) -> Vec<u8> {
+        relay(data, chunk_read, false)
+    }
+
+    /// `no_pipes`: the pool is empty and no pipe can be created, as at the descriptor limit.
+    fn relay(data: &[u8], chunk_read: usize, no_pipes: bool) -> Vec<u8> {
         let (src_in, src) = nonblocking_pair();
         let (dst, dst_out) = nonblocking_pair();
         let _ = sys::set_opt(dst.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, 4096 as libc::c_int);
-        let mut pool = PipePool::default();
-        for _ in 0..4 {
+        let mut pool = PipePool { exhausted: no_pipes, ..PipePool::default() };
+        for _ in 0..if no_pipes { 0 } else { 4 } {
             let pipe = sys::pipe().unwrap();
             unsafe { libc::fcntl(pipe.1.raw(), libc::F_SETPIPE_SZ, 4096) };
             pool.free.push(pipe);
@@ -512,6 +547,7 @@ mod tests {
             }
         }
         assert!(d.done, "relay did not finish");
+        assert_eq!(pool.held, 0, "a finished direction still holds a pipe");
         got
     }
 
@@ -522,6 +558,14 @@ mod tests {
         let data: Vec<u8> = (0..3_000_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
         for chunk in [100, 3000, 65536] {
             assert!(relay_through_tiny_pipes(&data, chunk) == data, "bytes lost or reordered (reader chunk {chunk})");
+        }
+    }
+
+    #[test]
+    fn relay_without_pipes_falls_back_to_copying() {
+        let data: Vec<u8> = (0..2_000_000u32).map(|i| (i * 13 + i / 97) as u8).collect();
+        for chunk in [3000, 65536] {
+            assert!(relay(&data, chunk, true) == data, "bytes lost or reordered without pipes (reader chunk {chunk})");
         }
     }
 

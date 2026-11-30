@@ -93,11 +93,11 @@ fn assert_routable(name: &str) {
 }
 
 /// Feeds `buf` the way the TCP path does: a growing prefix, re-detected after every read.
-fn detect_incrementally(rng: &mut Rng, buf: &[u8]) {
+fn detect_incrementally(rng: &mut Rng, proto: Proto, buf: &[u8]) {
     let mut end = 0;
     while end < buf.len() {
         end = (end + 1 + rng.below(2048)).min(buf.len());
-        match sniff::detect(&buf[..end]) {
+        match sniff::detect(proto, &buf[..end]) {
             Sniff::Found(_, Some(name)) => return assert_routable(&name),
             Sniff::Found(_, None) | Sniff::Invalid => return,
             Sniff::Incomplete => {}
@@ -113,11 +113,11 @@ fn fuzz_tls_client_hello() {
         let msg = client_hello_msg(Some(names[i % names.len()]), rng.below(3000));
         let mut buf = records(&msg, [16384, 1000, 50, 7, 1][rng.below(5)]);
         mutate(&mut rng, &mut buf);
-        if let Sniff::Found(proto, Some(name)) = sniff::detect(&buf) {
+        if let Sniff::Found(proto, Some(name)) = sniff::detect(Proto::Tls, &buf) {
             assert_eq!(proto, Proto::Tls);
             assert_routable(&name);
         }
-        detect_incrementally(&mut rng, &buf);
+        detect_incrementally(&mut rng, Proto::Tls, &buf);
         // The same mutations applied to a bare handshake message, as QUIC delivers it.
         let mut bare = msg;
         mutate(&mut rng, &mut bare);
@@ -140,10 +140,10 @@ fn fuzz_http_request() {
     for i in 0..iterations(30_000) {
         let mut buf = bases[i % bases.len()].to_vec();
         mutate(&mut rng, &mut buf);
-        if let Sniff::Found(_, Some(name)) = sniff::detect(&buf) {
+        if let Sniff::Found(_, Some(name)) = sniff::detect(Proto::Http, &buf) {
             assert_routable(&name);
         }
-        detect_incrementally(&mut rng, &buf);
+        detect_incrementally(&mut rng, Proto::Http, &buf);
     }
 }
 
@@ -158,8 +158,10 @@ fn fuzz_random_bytes() {
         if !buf.is_empty() && rng.below(2) == 0 {
             buf[0] = 0x16; // force the TLS path
         }
-        if let Sniff::Found(_, Some(name)) = sniff::detect(&buf) {
-            assert_routable(&name);
+        for proto in [Proto::Tls, Proto::Http] {
+            if let Sniff::Found(_, Some(name)) = sniff::detect(proto, &buf) {
+                assert_routable(&name);
+            }
         }
         let mut quic = quic::Initial::default();
         let _ = quic.feed(&buf);
@@ -270,7 +272,7 @@ fn worst_case_inputs_are_cheap() {
     // ~5400 one-byte TLS records, the most records that fit in the sniff buffer.
     let msg = client_hello_msg(Some("example.com"), 20_000);
     let tiny_records = records(&msg, 1);
-    let t = timed(|| assert_eq!(sniff::detect(&tiny_records[..sniff::MAX]), Sniff::Incomplete));
+    let t = timed(|| assert_eq!(sniff::detect(Proto::Tls, &tiny_records[..sniff::MAX]), Sniff::Incomplete));
     assert!(t < budget, "1-byte TLS records: {t:?}");
 
     // 32 KB of header lines without a Host header.
@@ -278,7 +280,7 @@ fn worst_case_inputs_are_cheap() {
     while headers.len() < sniff::MAX {
         headers.extend(b"X: y\r\n");
     }
-    let t = timed(|| assert_eq!(sniff::detect(&headers[..sniff::MAX]), Sniff::Incomplete));
+    let t = timed(|| assert_eq!(sniff::detect(Proto::Http, &headers[..sniff::MAX]), Sniff::Incomplete));
     assert!(t < budget, "header lines: {t:?}");
 
     // A pending QUIC flow's full allowance of datagrams, each packed with 1-byte CRYPTO frames in reverse order.

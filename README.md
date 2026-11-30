@@ -46,7 +46,9 @@ api.example.com                       10.0.50.3    8080 8443
   The most specific match wins.
 - A domain may appear only once in the file. Connections for unmapped names are closed.
 
-Edit it with the CLI. The CLI validates the change, takes a lock, and atomically replaces the file:
+Edit it with the CLI. The CLI validates the change, takes a lock (`.mappings.lock` beside the file, readable only
+by its owner, so other local users cannot block edits; an edit gives up after 10 s), and atomically replaces the
+file:
 
 ```
 hostroute add    www2.example.com 10.0.50.2          # joins the existing 10.0.50.2 line
@@ -87,8 +89,9 @@ sudo systemctl daemon-reload && sudo systemctl enable --now hostroute
 
 ## Running
 
-By default it listens on tcp `[::]:80`, tcp `[::]:443` and udp `[::]:443` (dual stack). `--tcp ADDR:PORT` and
-`--udp ADDR:PORT` replace the defaults. `SIGTERM` stops accepting and exits once open connections finish.
+By default it listens for plain HTTP on tcp `[::]:80`, TLS on tcp `[::]:443` and QUIC on udp `[::]:443` (dual
+stack). `--http ADDR:PORT`, `--tls ADDR:PORT` and `--udp ADDR:PORT` replace the defaults. Each TCP port accepts
+only its own protocol: TLS sent to the HTTP port, or plain HTTP to the TLS port, is refused like malformed input. `SIGTERM` stops accepting and exits once open connections finish.
 
 ### Network requirements
 
@@ -141,8 +144,9 @@ is detected by TCP keepalive after about 7 minutes.
 
 ## Hostile traffic
 
-- **Refused connections are reset (RST), never answered.** This covers an unknown name, malformed first bytes,
-  a timeout, and an unreachable backend. Not a byte is sent back, and unlike a normal close, a reset leaves no
+- **Refused connections are reset (RST), never answered.** This covers an unknown name, malformed first bytes
+  (including the wrong protocol for the port, and a TLS or QUIC server name that is not a valid hostname), a
+  timeout, and an unreachable backend. Only a request that carries no name at all goes to `*`. Not a byte is sent back, and unlike a normal close, a reset leaves no
   TIME_WAIT socket on the proxy, so scanners cannot pile those up. The proxy never answers a UDP datagram on its
   own either, so it cannot be used for reflection or amplification.
 - **Slow clients:** a TCP client gets 10 s and 64 reads to deliver its first bytes. Clients that connect and

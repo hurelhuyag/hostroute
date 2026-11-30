@@ -13,11 +13,14 @@ pub enum Sniff {
     Found(Proto, Option<String>),
 }
 
-pub fn detect(buf: &[u8]) -> Sniff {
-    match buf.first() {
-        None => Sniff::Incomplete,
-        Some(0x16) => tls(buf),
-        Some(_) => http(buf),
+/// `proto` is what the listener accepts. Its first bytes must be that protocol; anything else (TLS on the HTTP
+/// port, HTTP on the TLS port) is refused like any malformed input, never guessed at.
+pub fn detect(proto: Proto, buf: &[u8]) -> Sniff {
+    match (proto, buf.first()) {
+        (_, None) => Sniff::Incomplete,
+        (Proto::Tls, Some(0x16)) => tls(buf),
+        (Proto::Tls, Some(_)) => Sniff::Invalid,
+        (Proto::Http, Some(_)) => http(buf),
     }
 }
 
@@ -58,7 +61,8 @@ fn found(sni: Option<Option<String>>) -> Sniff {
 }
 
 /// Extracts the server_name from a complete handshake message (4-byte header included).
-/// Outer `None`: malformed; inner `None`: no usable name.
+/// Outer `None`: malformed, including a name that is not a valid hostname (refused, so it can never fall through
+/// to the `*` fallback); inner `None`: no name sent.
 pub fn client_hello(msg: &[u8]) -> Option<Option<String>> {
     if msg.len() < 4 || msg[0] != 1 {
         return None;
@@ -91,7 +95,7 @@ pub fn client_hello(msg: &[u8]) -> Option<Option<String>> {
             let n = list.u16()? as usize;
             let name = list.take(n)?;
             if name_type == 0 {
-                return Some(hostname(name));
+                return hostname(name).map(Some);
             }
         }
         return Some(None);
@@ -295,49 +299,49 @@ pub mod tests {
     #[test]
     fn tls_single_record() {
         let buf = records(&client_hello_msg(Some("Www.Example.COM."), 1800), 16384);
-        assert_eq!(detect(&buf), Sniff::Found(Proto::Tls, Some("www.example.com".into())));
+        assert_eq!(detect(Proto::Tls, &buf), Sniff::Found(Proto::Tls, Some("www.example.com".into())));
         for cut in [1, 4, 5, 100, buf.len() - 1] {
-            assert_eq!(detect(&buf[..cut]), Sniff::Incomplete, "cut at {cut}");
+            assert_eq!(detect(Proto::Tls, &buf[..cut]), Sniff::Incomplete, "cut at {cut}");
         }
     }
 
     #[test]
     fn tls_split_records() {
         let buf = records(&client_hello_msg(Some("a.example.com"), 3000), 1000);
-        assert_eq!(detect(&buf), Sniff::Found(Proto::Tls, Some("a.example.com".into())));
-        assert_eq!(detect(&buf[..1500]), Sniff::Incomplete);
+        assert_eq!(detect(Proto::Tls, &buf), Sniff::Found(Proto::Tls, Some("a.example.com".into())));
+        assert_eq!(detect(Proto::Tls, &buf[..1500]), Sniff::Incomplete);
     }
 
     #[test]
     fn tls_without_sni() {
         let buf = records(&client_hello_msg(None, 0), 16384);
-        assert_eq!(detect(&buf), Sniff::Found(Proto::Tls, None));
+        assert_eq!(detect(Proto::Tls, &buf), Sniff::Found(Proto::Tls, None));
     }
 
     #[test]
     fn tls_garbage() {
-        assert_eq!(detect(&[0x16, 3, 1, 0, 5, 2, 0, 0, 1, 0]), Sniff::Invalid);
-        assert_eq!(detect(&[0x16, 9, 9, 0, 5]), Sniff::Invalid);
+        assert_eq!(detect(Proto::Tls, &[0x16, 3, 1, 0, 5, 2, 0, 0, 1, 0]), Sniff::Invalid);
+        assert_eq!(detect(Proto::Tls, &[0x16, 9, 9, 0, 5]), Sniff::Invalid);
     }
 
     #[test]
     fn http_host() {
         assert_eq!(
-            detect(b"GET / HTTP/1.1\r\nUser-Agent: x\r\nHOST:  Example.com:8080 \r\n\r\n"),
+            detect(Proto::Http, b"GET / HTTP/1.1\r\nUser-Agent: x\r\nHOST:  Example.com:8080 \r\n\r\n"),
             Sniff::Found(Proto::Http, Some("example.com".into()))
         );
         assert_eq!(
-            detect(b"\r\nPOST /a HTTP/1.1\nHost: b.example.com\n\n"),
+            detect(Proto::Http, b"\r\nPOST /a HTTP/1.1\nHost: b.example.com\n\n"),
             Sniff::Found(Proto::Http, Some("b.example.com".into()))
         );
         assert_eq!(
-            detect(b"GET / HTTP/1.1\r\nHost: [2001:db8::1]:80\r\n\r\n"),
+            detect(Proto::Http, b"GET / HTTP/1.1\r\nHost: [2001:db8::1]:80\r\n\r\n"),
             Sniff::Found(Proto::Http, Some("2001:db8::1".into()))
         );
-        assert_eq!(detect(b"GET / HTTP/1.0\r\n\r\n"), Sniff::Found(Proto::Http, None));
-        assert_eq!(detect(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), Sniff::Found(Proto::Http, None));
+        assert_eq!(detect(Proto::Http, b"GET / HTTP/1.0\r\n\r\n"), Sniff::Found(Proto::Http, None));
+        assert_eq!(detect(Proto::Http, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), Sniff::Found(Proto::Http, None));
         assert_eq!(
-            detect(b"GET / HTTP/1.1\r\nX-Host: evil.test\r\nHost: a.test\r\n\r\nHost: b.test"),
+            detect(Proto::Http, b"GET / HTTP/1.1\r\nX-Host: evil.test\r\nHost: a.test\r\n\r\nHost: b.test"),
             found_http("a.test")
         );
     }
@@ -348,10 +352,13 @@ pub mod tests {
 
     #[test]
     fn http_request_line_host() {
-        assert_eq!(detect(b"GET http://A.test/x HTTP/1.1\r\nHost: a.test\r\n\r\n"), found_http("a.test"));
-        assert_eq!(detect(b"GET http://a.test:8080/x?y HTTP/1.0\r\n\r\n"), found_http("a.test"));
-        assert_eq!(detect(b"CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\n\r\n"), found_http("a.test"));
-        assert_eq!(detect(b"OPTIONS * HTTP/1.1\r\nHost: a.test\r\n\r\n"), found_http("a.test"));
+        assert_eq!(detect(Proto::Http, b"GET http://A.test/x HTTP/1.1\r\nHost: a.test\r\n\r\n"), found_http("a.test"));
+        assert_eq!(detect(Proto::Http, b"GET http://a.test:8080/x?y HTTP/1.0\r\n\r\n"), found_http("a.test"));
+        assert_eq!(
+            detect(Proto::Http, b"CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\n\r\n"),
+            found_http("a.test")
+        );
+        assert_eq!(detect(Proto::Http, b"OPTIONS * HTTP/1.1\r\nHost: a.test\r\n\r\n"), found_http("a.test"));
     }
 
     #[test]
@@ -373,17 +380,34 @@ pub mod tests {
             b"Get / HTTP/1.1\r\nHost: a.test\r\n\r\n",
         ];
         for req in refused {
-            assert_eq!(detect(req), Sniff::Invalid, "{}", String::from_utf8_lossy(req));
+            assert_eq!(detect(Proto::Http, req), Sniff::Invalid, "{}", String::from_utf8_lossy(req));
         }
         // Routing waits for the end of the header block, so a later duplicate cannot slip past.
-        assert_eq!(detect(b"GET / HTTP/1.1\r\nHost: a.test\r\n"), Sniff::Incomplete);
+        assert_eq!(detect(Proto::Http, b"GET / HTTP/1.1\r\nHost: a.test\r\n"), Sniff::Incomplete);
+    }
+
+    #[test]
+    fn each_port_accepts_only_its_protocol() {
+        let hello = records(&client_hello_msg(Some("a.example.com"), 0), 16384);
+        assert_eq!(detect(Proto::Http, &hello), Sniff::Invalid, "TLS on the HTTP port");
+        assert_eq!(detect(Proto::Tls, b"GET / HTTP/1.1\r\nHost: a.example.com\r\n\r\n"), Sniff::Invalid);
+        assert_eq!(detect(Proto::Tls, b"G"), Sniff::Invalid, "refused at the first byte");
+        assert_eq!(detect(Proto::Tls, b"\r\n"), Sniff::Invalid);
+    }
+
+    #[test]
+    fn invalid_sni_is_refused_not_treated_as_absent() {
+        for bad in ["bad..name", "a b.example.com", "x\u{0}.example.com", "\u{e9}.example.com", ""] {
+            let buf = records(&client_hello_msg(Some(bad), 0), 16384);
+            assert_eq!(detect(Proto::Tls, &buf), Sniff::Invalid, "{bad:?}");
+        }
     }
 
     #[test]
     fn http_incomplete_and_invalid() {
-        assert_eq!(detect(b"GET / HTTP/1.1\r\nHost: exa"), Sniff::Incomplete);
-        assert_eq!(detect(b"GET / HT"), Sniff::Incomplete);
-        assert_eq!(detect(b"SSH-2.0-OpenSSH\r\n"), Sniff::Invalid);
-        assert_eq!(detect(b"hello\r\n"), Sniff::Invalid);
+        assert_eq!(detect(Proto::Http, b"GET / HTTP/1.1\r\nHost: exa"), Sniff::Incomplete);
+        assert_eq!(detect(Proto::Http, b"GET / HT"), Sniff::Incomplete);
+        assert_eq!(detect(Proto::Http, b"SSH-2.0-OpenSSH\r\n"), Sniff::Invalid);
+        assert_eq!(detect(Proto::Http, b"hello\r\n"), Sniff::Invalid);
     }
 }

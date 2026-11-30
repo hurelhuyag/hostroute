@@ -21,7 +21,8 @@ use crate::mapping::Proto;
 use crate::quic::{self, Quic};
 use crate::sys::{self, Fd};
 use crate::worker::{
-    Entry, UDP_DRAIN_IDLE_TIMEOUT, UDP_IDLE_TIMEOUT, UDP_PENDING_TIMEOUT, UDP_UNCONFIRMED_TIMEOUT, Worker, token,
+    Entry, UDP_DRAIN_IDLE_TIMEOUT, UDP_IDLE_TIMEOUT, UDP_PENDING_TIMEOUT, UDP_REUSE_QUIET, UDP_UNCONFIRMED_TIMEOUT,
+    Worker, token,
 };
 
 /// Datagrams held per flow while waiting for the rest of the ClientHello (real clients need one to three).
@@ -35,6 +36,8 @@ pub const MAX_PENDING: usize = 1024;
 /// Established flows per worker not yet confirmed (one socket each). At the cap the oldest is evicted, so under a
 /// spoofed flood a real client still gets through as long as its handshake beats the eviction window.
 pub const MAX_UNCONFIRMED: usize = 2048;
+/// Connection IDs remembered per flow (a handshake uses two or three).
+const MAX_CIDS: usize = 4;
 /// Consecutive receive errors (ICMP reports and the like) tolerated before yielding to the event loop.
 const MAX_ERRORS: usize = 8;
 
@@ -48,6 +51,9 @@ pub struct Flow {
     listener: RawFd,
     reply_to: (SocketAddr, IpAddr),
     last: Instant,
+    /// Connection IDs a client Initial of this flow's connection can be addressed to: the client's original
+    /// Destination Connection ID and the Source Connection IDs of the backend's long-header packets.
+    cids: Vec<Vec<u8>>,
     state: State,
 }
 
@@ -78,6 +84,11 @@ fn backend_cid(d: &[u8]) -> Option<&[u8]> {
     let dcid_len = *d.get(5)? as usize;
     let scid_len = *d.get(6 + dcid_len)? as usize;
     d.get(7 + dcid_len..7 + dcid_len + scid_len)
+}
+
+/// Destination Connection ID of a client Initial.
+fn initial_dcid(d: &[u8]) -> Option<&[u8]> {
+    d.get(6..6 + *d.get(5)? as usize)
 }
 
 /// Whether a client packet is addressed to `cid`.
@@ -112,18 +123,46 @@ impl Worker {
                     errors = 0;
                     let Some(dst) = d.dst else { continue };
                     let key = (sys::unmap(d.src), sys::unmap(SocketAddr::new(dst, port)));
-                    let data = &buf[..d.len];
-                    // A GRO batch holds datagrams of one flow: an established flow takes it whole.
-                    if !self.udp_relay_up(key, data, d.seg) {
-                        for datagram in data.chunks(d.seg.max(1)) {
-                            self.udp_datagram(datagram, key, lfd, (d.src, dst));
-                        }
+                    let seg = d.seg.max(1);
+                    self.drop_superseded(key, &buf[..seg.min(d.len)]);
+                    // A GRO batch holds datagrams of one flow: an established flow takes it whole, including when one
+                    // of the batch's own datagrams just established it (the rest would otherwise be dropped).
+                    let mut rest = &buf[..d.len];
+                    while !rest.is_empty() && !self.udp_relay_up(key, rest, seg) {
+                        let (datagram, tail) = rest.split_at(seg.min(rest.len()));
+                        self.udp_datagram(datagram, key, lfd, (d.src, dst));
+                        rest = tail;
                     }
                 }
                 Err(_) => errors += 1,
             }
         }
+        // Edge-triggered: datagrams still queued behind the errors raise no new event, so come back for them.
+        if errors == MAX_ERRORS {
+            self.resume.push(token(idx, generation, 0));
+        }
         self.buf = buf;
+    }
+
+    /// Flows are keyed by the client's address, so a new connection from an address an old flow still holds (the
+    /// old connection ended, but its flow lingers until idle) would be relayed to the old connection's backend: to
+    /// another tenant. A client Initial addressed to a connection ID the flow does not know starts a new connection;
+    /// the old flow then makes way, if it is still pending or has been quiet for `UDP_REUSE_QUIET`.
+    fn drop_superseded(&mut self, key: Key, d: &[u8]) {
+        let Some(&(idx, generation)) = self.flows.get(&key) else { return };
+        let Some(Entry::Udp(f)) = self.slab.get(idx, generation) else { return };
+        if !quic::is_initial(d) {
+            return;
+        }
+        let Some(dcid) = initial_dcid(d) else { return };
+        let new_connection = !f.cids.iter().any(|c| c == dcid);
+        let replaceable = match f.state {
+            State::Pending { .. } => true,
+            State::Up { .. } => self.now.duration_since(f.last) >= UDP_REUSE_QUIET,
+        };
+        if new_connection && replaceable {
+            self.remove_flow(idx);
+        }
     }
 
     /// Client -> backend for an established flow. False if the datagrams belong to no established flow.
@@ -190,7 +229,8 @@ impl Worker {
             self.udp_pending_timeout(old, old_gen);
         }
         let state = State::Pending { sniff, queued: vec![d.to_vec()], queued_bytes: d.len() };
-        let flow = Box::new(Flow { key, listener, reply_to, last: self.now, state });
+        let cids = initial_dcid(d).map(|c| vec![c.to_vec()]).unwrap_or_default();
+        let flow = Box::new(Flow { key, listener, reply_to, last: self.now, cids, state });
         let (idx, generation) = self.slab.insert(Entry::Udp(flow));
         self.flows.insert(key, (idx, generation));
         self.active += 1;
@@ -285,6 +325,14 @@ impl Worker {
                     errors = 0;
                     relayed = true;
                     let first = &self.buf[..d.seg.min(d.len)];
+                    if let Some(cid) = backend_cid(first)
+                        && !cid.is_empty()
+                        && cid.len() <= 20
+                        && f.cids.len() < MAX_CIDS
+                        && !f.cids.iter().any(|c| c == cid)
+                    {
+                        f.cids.push(cid.to_vec());
+                    }
                     match check {
                         Check::AwaitReply => match backend_cid(first) {
                             Some([]) => *check = Check::AwaitOneRtt,
@@ -301,6 +349,9 @@ impl Worker {
                 }
                 Err(_) => errors += 1,
             }
+        }
+        if errors == MAX_ERRORS {
+            self.resume.push(token(idx, generation, 1));
         }
         if relayed {
             f.last = self.now;

@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::mapping;
+use crate::mapping::{self, Proto};
 use crate::slab::Slab;
 use crate::sys::{self, Epoll, Fd};
 use crate::tcp::{Conn, PipePool};
@@ -25,12 +25,18 @@ pub const UDP_UNCONFIRMED_TIMEOUT: Duration = Duration::from_secs(10);
 /// UDP flows are dropped after this much silence; longer than any common QUIC idle timeout.
 /// (Shortened in leak-check test builds so the torture tests can watch flows of finished QUIC connections go.)
 pub const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(if cfg!(feature = "leak-check") { 15 } else { 300 });
+/// A client Initial for a connection unknown to its flow replaces an established flow that has been this quiet: the
+/// client's address was handed to a new connection (port reuse by the client's OS or a NAT). Live connections are
+/// never this quiet in the client's direction mid-handshake, and a spoofed Initial cannot cut one that is active.
+pub const UDP_REUSE_QUIET: Duration = Duration::from_secs(2);
 /// While draining, a flow this quiet is taken to be finished: QUIC's close is encrypted, so silence is all we see.
 pub const UDP_DRAIN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Listener {
     pub fd: Fd,
     pub port: u16,
+    /// What a TCP listener accepts; anything else on it is refused (UDP listeners carry QUIC, i.e. TLS).
+    pub proto: Proto,
 }
 
 pub enum Entry {
@@ -80,7 +86,7 @@ pub fn token(idx: usize, generation: u32, side: u64) -> u64 {
 }
 
 impl Worker {
-    pub fn new(tcp: Vec<Fd>, udp: Vec<Fd>, wake: Fd, fd_budget: usize) -> io::Result<Worker> {
+    pub fn new(tcp: Vec<(Fd, Proto)>, udp: Vec<Fd>, wake: Fd, fd_budget: usize) -> io::Result<Worker> {
         let mut w = Worker {
             ep: Epoll::new()?,
             slab: Slab::new(),
@@ -104,13 +110,14 @@ impl Worker {
             draining: false,
             last_warning: None,
         };
-        let listener = |fd: Fd| -> io::Result<Listener> { Ok(Listener { port: sys::local_port(fd.raw())?, fd }) };
+        let listener =
+            |fd: Fd, proto| -> io::Result<Listener> { Ok(Listener { port: sys::local_port(fd.raw())?, fd, proto }) };
         let mut entries = Vec::new();
-        for fd in tcp {
-            entries.push(Entry::TcpListen(listener(fd)?));
+        for (fd, proto) in tcp {
+            entries.push(Entry::TcpListen(listener(fd, proto)?));
         }
         for fd in udp {
-            entries.push(Entry::UdpListen(listener(fd)?));
+            entries.push(Entry::UdpListen(listener(fd, Proto::Tls)?));
         }
         for entry in entries {
             let raw = match &entry {
@@ -140,7 +147,12 @@ impl Worker {
             let n = self.ep.wait(&mut events, timeout);
             self.now = Instant::now();
             // Work left over from the previous pass first, then the new events; each handler is bounded.
-            for tok in std::mem::take(&mut self.resume) {
+            // A handler can be queued twice in one pass (its own leftover work plus a new event). Run each once, or a
+            // busy connection would keep re-queueing extra copies and claim a growing share of the loop.
+            let mut resume = std::mem::take(&mut self.resume);
+            resume.sort_unstable();
+            resume.dedup();
+            for tok in resume {
                 self.dispatch(tok, 0);
             }
             for ev in &events[..n] {

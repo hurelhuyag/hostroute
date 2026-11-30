@@ -12,6 +12,8 @@ static ALLOCATOR: leak_check::Counting = leak_check::Counting;
 #[cfg(test)]
 mod fuzz;
 mod mapping;
+#[cfg(test)]
+mod mixup;
 mod quic;
 mod slab;
 mod sniff;
@@ -27,13 +29,14 @@ use std::process::exit;
 use std::sync::atomic::Ordering;
 use std::thread::{self, JoinHandle};
 
+use mapping::Proto;
 use worker::{SHUTDOWN, Worker};
 
 const DEFAULT_MAPPINGS: &str = "/etc/hostroute/mappings";
 
 const USAGE: &str = "\
 usage:
-  hostroute run    [-f FILE] [--tcp ADDR:PORT]... [--udp ADDR:PORT]...
+  hostroute run    [-f FILE] [--http ADDR:PORT]... [--tls ADDR:PORT]... [--udp ADDR:PORT]...
   hostroute add    [-f FILE] DOMAIN[,DOMAIN...] IP [HTTP_PORT TLS_PORT]
   hostroute remove [-f FILE] DOMAIN[,DOMAIN...] [IP [HTTP_PORT TLS_PORT]]
   hostroute ls     [-f FILE]
@@ -44,8 +47,9 @@ FILE (default /etc/hostroute/mappings) holds one backend per line:
 Ports are the backend's plain HTTP and TLS ports, 80 and 443 when omitted; QUIC uses the TLS port.
 A domain may be `*.example.com` (any subdomain) or `*` (everything else, and clients that send no name).
 
-`run` listens on tcp [::]:80, tcp [::]:443 and udp [::]:443 unless --tcp/--udp are given, and reloads FILE
-whenever it changes (or on SIGHUP); open connections are never touched by a reload. SIGTERM stops accepting
+`run` listens for plain HTTP on tcp [::]:80, TLS on tcp [::]:443 and QUIC on udp [::]:443 unless
+--http/--tls/--udp are given; a TCP port accepts only its own protocol. It reloads FILE whenever it changes (or on
+SIGHUP); open connections are never touched by a reload. SIGTERM stops accepting
 and exits once open connections finish. `add` and `remove` edit FILE atomically; the running proxy picks the
 change up by itself.";
 
@@ -87,22 +91,36 @@ fn main() {
 }
 
 fn run(file: &Path, args: &[String]) -> Result<String, String> {
-    let (mut tcp, mut udp) = (Vec::new(), Vec::new());
+    let (mut http, mut tls, mut udp) = (Vec::new(), Vec::new(), Vec::new());
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let list = match flag.as_str() {
-            "--tcp" => &mut tcp,
+            "--http" => &mut http,
+            "--tls" => &mut tls,
             "--udp" => &mut udp,
+            "--tcp" => usage_error("--tcp was replaced by --http and --tls: each TCP port accepts one protocol"),
             _ => usage_error(&format!("unknown option `{flag}`")),
         };
         let Some(value) = it.next() else { usage_error(&format!("{flag} needs ADDR:PORT")) };
         list.push(value.parse::<SocketAddr>().map_err(|_| format!("invalid address `{value}`"))?);
     }
-    if tcp.is_empty() && udp.is_empty() {
+    if http.is_empty() && tls.is_empty() && udp.is_empty() {
         let any: SocketAddr = "[::]:0".parse().unwrap();
-        tcp = vec![SocketAddr::new(any.ip(), 80), SocketAddr::new(any.ip(), 443)];
+        http = vec![SocketAddr::new(any.ip(), 80)];
+        tls = vec![SocketAddr::new(any.ip(), 443)];
         udp = vec![SocketAddr::new(any.ip(), 443)];
     }
+    // SO_REUSEPORT would let an HTTP and a TLS listener share a port, each getting a random share of connections.
+    for h in &http {
+        if let Some(t) = tls
+            .iter()
+            .find(|t| t.port() == h.port() && (t.ip() == h.ip() || t.ip().is_unspecified() || h.ip().is_unspecified()))
+        {
+            return Err(format!("--http {h} and --tls {t} overlap: a TCP port accepts one protocol"));
+        }
+    }
+    let tcp: Vec<(SocketAddr, Proto)> =
+        http.iter().map(|a| (*a, Proto::Http)).chain(tls.iter().map(|a| (*a, Proto::Tls))).collect();
 
     let nofile = sys::raise_nofile_limit();
     let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -128,7 +146,7 @@ fn run(file: &Path, args: &[String]) -> Result<String, String> {
             let socket = if udp { sys::udp_listener(addr) } else { sys::tcp_listener(addr, cpu) };
             socket.map_err(|e| format!("cannot listen on {} {addr}: {e}", if udp { "udp" } else { "tcp" }))
         };
-        let tcp_fds = tcp.iter().map(|a| listen(a, false)).collect::<Result<Vec<_>, _>>()?;
+        let tcp_fds = tcp.iter().map(|(a, p)| listen(a, false).map(|fd| (fd, *p))).collect::<Result<Vec<_>, _>>()?;
         let udp_fds = udp.iter().map(|a| listen(a, true)).collect::<Result<Vec<_>, _>>()?;
         let wake = sys::eventfd().map_err(|e| format!("eventfd: {e}"))?;
         wakes.push(wake.raw());
@@ -142,8 +160,12 @@ fn run(file: &Path, args: &[String]) -> Result<String, String> {
             .map_err(|e| format!("spawn: {e}"))?;
         workers.push(handle);
     }
-    let addrs: Vec<String> =
-        tcp.iter().map(|a| format!("tcp {a}")).chain(udp.iter().map(|a| format!("udp {a}"))).collect();
+    let addrs: Vec<String> = http
+        .iter()
+        .map(|a| format!("http {a}"))
+        .chain(tls.iter().map(|a| format!("tls {a}")))
+        .chain(udp.iter().map(|a| format!("udp {a}")))
+        .collect();
     log!("listening on {} with {} workers, {fd_budget} file descriptors each", addrs.join(", "), workers.len());
 
     control(file, text, signals.raw(), &wakes, workers);

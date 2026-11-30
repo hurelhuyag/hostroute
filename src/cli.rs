@@ -7,6 +7,7 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::mapping::{self, Entry, Table, Target};
 
@@ -137,7 +138,7 @@ fn read(path: &Path) -> Result<String, String> {
 }
 
 fn edit(path: &Path, change: impl FnOnce(&mut Vec<Line>) -> Result<String, String>) -> Result<String, String> {
-    let _lock = lock(path)?;
+    let _lock = lock(path, LOCK_WAIT)?;
     let text = read(path)?;
     Table::parse(&text).map_err(|e| format!("{}: {e}; fix the file by hand first", path.display()))?;
     let mut lines: Vec<Line> = text
@@ -156,15 +157,43 @@ fn edit(path: &Path, change: impl FnOnce(&mut Vec<Line>) -> Result<String, Strin
     Ok(report)
 }
 
-/// Serializes concurrent edits by locking the file's directory: the mapping file itself is replaced on every
-/// edit, and a separate lock file would be left behind in /etc.
-fn lock(path: &Path) -> Result<File, String> {
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let file = File::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(format!("{}: {}", dir.display(), io::Error::last_os_error()));
+/// How long an edit waits for another one to finish before giving up.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// Serializes concurrent edits with a lock file beside the mapping file (`.mappings.lock`), created mode 0600 so
+/// that only its owner (root, for the system file) can open it. Any file others can open would do as a lock for
+/// them too: a local user could flock the world-readable directory or mapping file and block every edit. Never
+/// follows a symlink, and gives up after `wait` instead of hanging.
+fn lock(path: &Path, wait: Duration) -> Result<File, String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let lock_path = path.with_file_name(format!(".{name}.lock"));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)
+        .map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    let deadline = Instant::now() + wait;
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(file);
+        }
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EWOULDBLOCK) {
+            return Err(format!("{}: {e}", lock_path.display()));
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "{}: another edit has held the lock for {}s; try again (`fuser {0}` shows who holds it)",
+                lock_path.display(),
+                wait.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
-    Ok(file)
 }
 
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
@@ -235,6 +264,20 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lock_is_private_and_never_hangs() {
+        let path = temp_file("lock", "example.com 10.0.0.1\n");
+        let held = lock(&path, LOCK_WAIT).unwrap();
+        let lock_file = path.with_file_name(".mappings.lock");
+        assert_eq!(fs::metadata(&lock_file).unwrap().permissions().mode() & 0o777, 0o600);
+        let start = std::time::Instant::now();
+        let err = lock(&path, Duration::from_millis(200)).unwrap_err();
+        assert!(err.contains("held the lock") && start.elapsed() < Duration::from_secs(2), "{err}");
+        drop(held);
+        add(&path, &args("b.example.com 10.0.0.2")).unwrap();
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

@@ -1,0 +1,466 @@
+//! Concurrency isolation, end to end through real workers: many TCP connections (TLS routed by SNI, HTTP by Host,
+//! copy and splice paths, refused and reset connections mixed in) and QUIC flows at once. Each checks that it
+//! reached its own tenant's backend and got back exactly its own bytes, never a byte of another connection's.
+//!
+//! Runs without privileges: clients use IPv6 loopback and backends IPv4 loopback, so the proxy connects from its
+//! own address instead of the client's (IP_TRANSPARENT needs CAP_NET_ADMIN). Everything else is the production
+//! path: listeners, epoll, sniffing, the pipe pool, timers, flow tables, draining.
+
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::mapping::{self, Proto, Table};
+use crate::quic::V1;
+use crate::quic::tests::initial_datagram;
+use crate::sniff::tests::{client_hello_msg, records};
+use crate::sys;
+use crate::worker::{SHUTDOWN, UDP_REUSE_QUIET, Worker};
+
+const TENANTS: usize = 6;
+/// Every backend starts its reply with an 8-byte tag naming its tenant and protocol.
+const TAG: usize = 8;
+/// Bytes before the tag in a QUIC backend reply: a long header naming the backend's connection ID.
+const QUIC_HEADER: usize = 15;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| self.next() as u8).collect()
+    }
+}
+
+fn tag(tenant: usize, proto: &str) -> Vec<u8> {
+    let tag = format!("t{tenant:02}-{proto:<4}").into_bytes();
+    assert_eq!(tag.len(), TAG);
+    tag
+}
+
+/// Backends of `TENANTS` tenants, each with an HTTP and a TLS port and a QUIC socket on the TLS port number, plus
+/// `hold.test`, whose backend never closes on its own. Installed as the mapping once per test process.
+fn backends() {
+    static READY: OnceLock<()> = OnceLock::new();
+    READY.get_or_init(|| {
+        sys::raise_nofile_limit();
+        let mut mappings = String::new();
+        for t in 0..TENANTS {
+            let http = TcpListener::bind("127.0.0.1:0").unwrap();
+            let (tls, quic) = tcp_and_udp_on_one_port();
+            let (http_port, tls_port) = (http.local_addr().unwrap().port(), tls.local_addr().unwrap().port());
+            serve_tcp(http, tag(t, "http"));
+            serve_tcp(tls, tag(t, "tls"));
+            serve_quic(quic, t);
+            mappings += &format!("tenant{t}.test,*.tenant{t}.test 127.0.0.1 {http_port} {tls_port}\n");
+        }
+        let hold = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = hold.local_addr().unwrap().port();
+        serve_hold(hold);
+        mappings += &format!("hold.test 127.0.0.1 {port} {port}\n");
+        mapping::install(Table::parse(&mappings).unwrap());
+    });
+}
+
+fn tcp_and_udp_on_one_port() -> (TcpListener, UdpSocket) {
+    for _ in 0..100 {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()) {
+            return (tcp, udp);
+        }
+    }
+    panic!("no port free for both TCP and UDP");
+}
+
+/// Sends its tag, then echoes everything until EOF, then closes its sending side.
+fn serve_tcp(listener: TcpListener, tag: Vec<u8>) {
+    thread::spawn(move || {
+        for s in listener.incoming() {
+            let (mut s, tag) = (s.unwrap(), tag.clone());
+            thread::spawn(move || {
+                if s.write_all(&tag).is_err() {
+                    return;
+                }
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) if s.write_all(&buf[..n]).is_ok() => {}
+                        _ => return, // reset: the test case decides whether that was expected
+                    }
+                }
+                let _ = s.shutdown(Shutdown::Write);
+            });
+        }
+    });
+}
+
+/// Replies to every datagram with a long header naming a connection ID it chose for that peer, its tag, and the
+/// datagram itself.
+fn serve_quic(socket: UdpSocket, tenant: usize) {
+    thread::spawn(move || {
+        let tag = tag(tenant, "quic");
+        let mut cids: HashMap<SocketAddr, [u8; 8]> = HashMap::new();
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let (n, peer) = socket.recv_from(&mut buf).unwrap();
+            let next = cids.len() as u32;
+            let cid = *cids.entry(peer).or_insert_with(|| {
+                let mut cid = [tenant as u8, 0xc1, 0xd0, 0, 0, 0, 0, 0];
+                cid[4..].copy_from_slice(&next.to_be_bytes());
+                cid
+            });
+            let mut reply = vec![0xc0, 0, 0, 0, 1, 0, 8];
+            reply.extend(cid);
+            reply.extend(&tag);
+            reply.extend(&buf[..n]);
+            let _ = socket.send_to(&reply, peer);
+        }
+    });
+}
+
+/// Resets seen by `hold.test` connections after their client half-closed.
+static HOLD_RESETS: AtomicUsize = AtomicUsize::new(0);
+
+/// Reads until EOF, answers `!`, then stays quiet without closing, like a server holding a long-poll, and counts
+/// the reset if one arrives.
+fn serve_hold(listener: TcpListener) {
+    thread::spawn(move || {
+        for s in listener.incoming() {
+            let mut s = s.unwrap();
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(_) => return,
+                    }
+                }
+                if s.write_all(b"!").is_err() {
+                    return;
+                }
+                for _ in 0..1000 {
+                    if let Ok(Some(_)) = s.take_error() {
+                        HOLD_RESETS.fetch_add(1, Ordering::SeqCst);
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            });
+        }
+    });
+}
+
+struct Proxy {
+    http: SocketAddr,
+    tls: SocketAddr,
+    udp: SocketAddr,
+    workers: Vec<(JoinHandle<()>, RawFd)>,
+}
+
+/// `n` workers sharing an HTTP, a TLS and a UDP port on `[::1]` through SO_REUSEPORT, as in production.
+fn start(n: usize, tcp: bool, udp: bool) -> Proxy {
+    backends();
+    let any: SocketAddr = "[::1]:0".parse().unwrap();
+    let mut p = Proxy { http: any, tls: any, udp: any, workers: Vec::new() };
+    for i in 0..n {
+        let mut tcp_fds = Vec::new();
+        if tcp {
+            for (addr, proto) in [(&mut p.http, Proto::Http), (&mut p.tls, Proto::Tls)] {
+                let fd = sys::tcp_listener(addr, i).expect("IPv6 loopback is needed for this test");
+                addr.set_port(sys::local_port(fd.raw()).unwrap());
+                tcp_fds.push((fd, proto));
+            }
+        }
+        let mut udp_fds = Vec::new();
+        if udp {
+            let fd = sys::udp_listener(&p.udp).expect("IPv6 loopback is needed for this test");
+            p.udp.set_port(sys::local_port(fd.raw()).unwrap());
+            udp_fds.push(fd);
+        }
+        let wake = sys::eventfd().unwrap();
+        let raw = wake.raw();
+        let worker = Worker::new(tcp_fds, udp_fds, wake, 1 << 20).unwrap();
+        p.workers.push((thread::spawn(move || worker.run()), raw));
+    }
+    p
+}
+
+/// Drains the workers: each exits only once it holds no connection, so a connection the proxy failed to close
+/// (or a miscounted one) keeps it running.
+fn drain(p: Proxy) {
+    SHUTDOWN.store(true, Ordering::Release);
+    for (_, wake) in &p.workers {
+        sys::eventfd_signal(*wake);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !p.workers.iter().all(|(w, _)| w.is_finished()) {
+        assert!(Instant::now() < deadline, "a worker still holds connections after every client finished");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn first_difference(got: &[u8], want: &[u8]) -> String {
+    let at = got.iter().zip(want).position(|(a, b)| a != b).unwrap_or(got.len().min(want.len()));
+    let show = |b: &[u8]| String::from_utf8_lossy(&b[at.min(b.len())..(at + 16).min(b.len())]).into_owned();
+    format!(
+        "got {} bytes, want {}; first difference at {at}: {:?} vs {:?}",
+        got.len(),
+        want.len(),
+        show(got),
+        show(want)
+    )
+}
+
+/// One TCP connection of a random kind; panics with a description if it sees anything not its own.
+/// `proxy` is (HTTP port, TLS port).
+fn tcp_case(proxy: (SocketAddr, SocketAddr), rng: &mut Rng, id: usize) {
+    let tenant = rng.below(TENANTS);
+    let tls = rng.below(2) == 0;
+    let kind = rng.below(10);
+    let name = match (kind, rng.below(3)) {
+        (9, _) => "nobody.test".to_string(),
+        (_, 0) => format!("tenant{tenant}.test"),
+        (_, 1) => format!("c{id}.tenant{tenant}.test"),
+        _ => format!("TENANT{tenant}.Test."),
+    };
+    let first = if tls {
+        records(&client_hello_msg(Some(&name), rng.below(3000)), [16384, 700][rng.below(2)])
+    } else {
+        format!("GET /{id} HTTP/1.1\r\nHost: {name}\r\nUser-Agent: mixup\r\n\r\n").into_bytes()
+    };
+    // Small payloads stay on the copy path, a full COPY_CHUNK flips a direction to splice, large ones run on it.
+    let size = match rng.below(4) {
+        0 => rng.below(64),
+        1 => rng.below(20_000),
+        2 => 16 * 1024,
+        _ => 100_000 + rng.below(400_000),
+    };
+    let payload = rng.bytes(size);
+    let mut want = tag(tenant, if tls { "tls" } else { "http" });
+    want.extend(&first);
+    want.extend(&payload);
+    let what = format!("connection {id} ({name}, {}, kind {kind})", if tls { "tls" } else { "http" });
+
+    // Kind 6 knocks on the other protocol's port: TLS on the HTTP port, HTTP on the TLS port.
+    let port = if tls == (kind == 6) { proxy.0 } else { proxy.1 };
+    let s = TcpStream::connect(port).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    match kind {
+        // Unknown name or wrong port: refused, and must not receive a single byte (of anyone's).
+        6 | 9 => {
+            let _ = (&s).write_all(&first);
+            let mut got = Vec::new();
+            let _ = (&s).read_to_end(&mut got);
+            assert!(got.is_empty(), "{what}: refused connection received {}", first_difference(&got, &[]));
+        }
+        // Reset mid-transfer, usually with data in flight in both directions: its pipes must never be reused.
+        8 => {
+            let _ = (&s).write_all(&first);
+            let _ = (&s).write_all(&payload[..payload.len().min(48 * 1024)]);
+            let mut got = vec![0u8; 1 + rng.below(30_000)];
+            let n = (&s).read(&mut got).unwrap_or(0);
+            assert!(want.starts_with(&got[..n]), "{what}: {}", first_difference(&got[..n], &want));
+            sys::linger0(s.as_raw_fd());
+        }
+        // Normal, with the first flight sometimes trickled in pieces so sniffing takes several reads.
+        _ => {
+            let got = thread::scope(|scope| {
+                let writer = scope.spawn(|| -> std::io::Result<()> {
+                    let mut w = &s;
+                    if kind == 7 {
+                        let (a, b) = first.split_at(first.len() / 3);
+                        let (b, c) = b.split_at(b.len() / 2);
+                        for piece in [a, b, c] {
+                            w.write_all(piece)?;
+                            thread::sleep(Duration::from_millis(3));
+                        }
+                    } else {
+                        w.write_all(&first)?;
+                    }
+                    for chunk in payload.chunks(1 + rng_chunk(id)) {
+                        w.write_all(chunk)?;
+                    }
+                    s.shutdown(Shutdown::Write)
+                });
+                let mut got = Vec::new();
+                let read = (&s).read_to_end(&mut got);
+                (writer.join().unwrap(), read, got)
+            });
+            let (written, read, got) = got;
+            assert!(written.is_ok() && read.is_ok(), "{what}: write {written:?}, read {read:?}");
+            assert!(got == want, "{what}: {}", first_difference(&got, &want));
+        }
+    }
+}
+
+/// Write sizes vary per connection, so segment boundaries differ between them.
+fn rng_chunk(id: usize) -> usize {
+    [100, 1500, 16 * 1024, 64 * 1024, 1 << 20][id % 5]
+}
+
+#[test]
+fn concurrent_tcp_connections_never_mix() {
+    let proxy = start(2, true, false);
+    let addr = (proxy.http, proxy.tls);
+    let threads: Vec<_> = (0..32)
+        .map(|t| {
+            thread::spawn(move || {
+                let mut rng = Rng(0x5eed_0000 + t as u64);
+                for i in 0..16 {
+                    tcp_case(addr, &mut rng, t * 1000 + i);
+                }
+            })
+        })
+        .collect();
+    let failures: Vec<String> = threads
+        .into_iter()
+        .filter_map(|t| t.join().err())
+        .map(|e| e.downcast_ref::<String>().cloned().unwrap_or_else(|| "panic".into()))
+        .collect();
+    assert!(failures.is_empty(), "{} client threads failed: {failures:#?}", failures.len());
+    drain(proxy);
+}
+
+/// Sends `d` until its echo comes back. Every reply on the way must come from `tag`'s backend and echo a datagram
+/// this flow sent; returns the reply to `d`.
+fn exchange(sock: &UdpSocket, d: &[u8], tag: &[u8], sent: &mut Vec<Vec<u8>>, what: &str) -> Vec<u8> {
+    sent.push(d.to_vec());
+    let mut buf = vec![0u8; 65536];
+    for _ in 0..40 {
+        sock.send(d).unwrap();
+        loop {
+            match sock.recv(&mut buf) {
+                Ok(n) => {
+                    let r = &buf[..n];
+                    assert!(n >= QUIC_HEADER + TAG, "{what}: short reply of {n} bytes");
+                    let (from, echoed) = r[QUIC_HEADER..].split_at(TAG);
+                    assert_eq!(from, tag, "{what}: reply from another backend");
+                    assert!(sent.iter().any(|s| s == echoed), "{what}: received a datagram it never sent");
+                    if echoed == d {
+                        return r.to_vec();
+                    }
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+                Err(e) => panic!("{what}: {e}"),
+            }
+        }
+    }
+    panic!("{what}: no reply");
+}
+
+/// One QUIC flow: a client Initial naming a tenant, then short-header packets addressed to the connection ID its
+/// backend chose (which also confirms the flow). Returns the client socket: kept open, its port cannot be reused by
+/// a later flow of this test while the proxy still holds the earlier flow (that case has its own test).
+fn quic_case(proxy: SocketAddr, rng: &mut Rng, id: usize) -> UdpSocket {
+    quic_case_from(UdpSocket::bind("[::1]:0").unwrap(), proxy, rng, id, None)
+}
+
+fn quic_case_from(sock: UdpSocket, proxy: SocketAddr, rng: &mut Rng, id: usize, tenant: Option<usize>) -> UdpSocket {
+    sock.connect(proxy).unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
+    let unknown = tenant.is_none() && rng.below(8) == 0;
+    let tenant = tenant.unwrap_or_else(|| rng.below(TENANTS));
+    let name = if unknown { "nobody.test".to_string() } else { format!("q{id}.tenant{tenant}.test") };
+    let what = format!("quic flow {id} ({name})");
+    let initial = initial_datagram(V1, &rng.bytes(8), 0, 0, &client_hello_msg(Some(&name), rng.below(500)));
+    if unknown {
+        let mut buf = [0u8; 2048];
+        for _ in 0..3 {
+            sock.send(&initial).unwrap();
+            if let Ok(n) = sock.recv(&mut buf) {
+                panic!("{what}: unrouted flow received {n} bytes");
+            }
+        }
+        return sock;
+    }
+    let tag = tag(tenant, "quic");
+    let mut sent = Vec::new();
+    let reply = exchange(&sock, &initial, &tag, &mut sent, &what);
+    let cid = reply[7..QUIC_HEADER].to_vec();
+    for seq in 0..10 {
+        let mut d = vec![0x40];
+        d.extend(&cid);
+        d.extend((id as u32).to_be_bytes());
+        d.push(seq);
+        let n = 20 + rng.below(1300);
+        d.extend(rng.bytes(n));
+        exchange(&sock, &d, &tag, &mut sent, &what);
+    }
+    sock
+}
+
+#[test]
+fn concurrent_quic_flows_never_mix() {
+    let proxy = start(2, false, true);
+    let addr = proxy.udp;
+    let threads: Vec<_> = (0..24)
+        .map(|t| {
+            thread::spawn(move || {
+                let mut rng = Rng(0x0901_c000 + t as u64);
+                (0..8).map(|i| quic_case(addr, &mut rng, t * 1000 + i)).collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let mut sockets = Vec::new();
+    let mut failures = Vec::new();
+    for t in threads {
+        match t.join() {
+            Ok(s) => sockets.extend(s),
+            Err(e) => failures.push(e.downcast_ref::<String>().cloned().unwrap_or_else(|| "panic".into())),
+        }
+    }
+    assert!(failures.is_empty(), "{} client threads failed: {failures:#?}", failures.len());
+    drop(sockets);
+}
+
+/// A new QUIC connection from an address an earlier, finished connection used (the client's OS or a NAT reused
+/// the port) is routed by its own SNI, not relayed to the earlier connection's backend, which may be another
+/// tenant's.
+#[test]
+fn reused_client_port_reaches_the_new_connections_backend() {
+    let proxy = start(1, false, true);
+    let mut rng = Rng(0x9e05e);
+    let first = quic_case_from(UdpSocket::bind("[::1]:0").unwrap(), proxy.udp, &mut rng, 1, Some(0));
+    let addr = first.local_addr().unwrap();
+    drop(first);
+    thread::sleep(UDP_REUSE_QUIET + Duration::from_millis(200));
+    quic_case_from(UdpSocket::bind(addr).unwrap(), proxy.udp, &mut rng, 2, Some(1));
+}
+
+/// A client that half-closes and then resets must not leave its connection (and the backend's) open for as long as
+/// the backend stays quiet.
+#[test]
+fn reset_after_half_close_reaches_the_backend() {
+    let proxy = start(1, true, false);
+    let before = HOLD_RESETS.load(Ordering::SeqCst);
+    let mut s = TcpStream::connect(proxy.http).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: hold.test\r\n\r\n").unwrap();
+    s.shutdown(Shutdown::Write).unwrap();
+    let mut byte = [0u8; 1];
+    s.read_exact(&mut byte).unwrap(); // the backend has seen our FIN
+    sys::linger0(s.as_raw_fd());
+    drop(s);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while HOLD_RESETS.load(Ordering::SeqCst) == before {
+        assert!(Instant::now() < deadline, "the client's reset never reached the backend");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
