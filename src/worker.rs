@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::mapping;
 use crate::slab::Slab;
 use crate::sys::{self, Epoll, Fd};
-use crate::tcp::Conn;
+use crate::tcp::{Conn, PipePool};
 use crate::udp::Flow;
 
 pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -51,7 +51,7 @@ pub struct Worker {
     pub slab: Slab<Entry>,
     pub now: Instant,
     pub table: mapping::Cached,
-    pub pipes: Vec<(Fd, Fd)>,
+    pub pipes: PipePool,
     pub flows: HashMap<(SocketAddr, SocketAddr), (usize, u32)>,
     pub buf: Vec<u8>,
     pub handshake_timers: Timers,
@@ -61,6 +61,12 @@ pub struct Worker {
     listeners: Vec<usize>,
     /// Open connections and flows; a draining worker exits when this reaches zero.
     pub active: usize,
+    pub tcp_conns: usize,
+    /// File descriptors this worker may use; new connections and flows are refused beyond it, so the process
+    /// never runs out halfway through one (a pipe or backend socket that cannot be opened).
+    pub fd_budget: usize,
+    /// Tokens whose handlers stopped at their work budget with work left; run again before blocking.
+    pub resume: Vec<u64>,
     pub pending_flows: usize,
     pub unconfirmed_flows: usize,
     pub accept_retry: bool,
@@ -74,13 +80,13 @@ pub fn token(idx: usize, generation: u32, side: u64) -> u64 {
 }
 
 impl Worker {
-    pub fn new(tcp: Vec<Fd>, udp: Vec<Fd>, wake: Fd) -> io::Result<Worker> {
+    pub fn new(tcp: Vec<Fd>, udp: Vec<Fd>, wake: Fd, fd_budget: usize) -> io::Result<Worker> {
         let mut w = Worker {
             ep: Epoll::new()?,
             slab: Slab::new(),
             now: Instant::now(),
             table: mapping::Cached::new(),
-            pipes: Vec::new(),
+            pipes: PipePool::default(),
             flows: HashMap::new(),
             buf: vec![0; 65536],
             handshake_timers: Timers::new(),
@@ -89,6 +95,9 @@ impl Worker {
             idle_timers: IdleTimers::new(),
             listeners: Vec::new(),
             active: 0,
+            tcp_conns: 0,
+            fd_budget,
+            resume: Vec::new(),
             pending_flows: 0,
             unconfirmed_flows: 0,
             accept_retry: false,
@@ -121,9 +130,19 @@ impl Worker {
     pub fn run(mut self) {
         let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; 1024];
         loop {
-            let timeout = if self.accept_retry { 50 } else { 1000 };
+            let timeout = if !self.resume.is_empty() {
+                0
+            } else if self.accept_retry {
+                50
+            } else {
+                1000
+            };
             let n = self.ep.wait(&mut events, timeout);
             self.now = Instant::now();
+            // Work left over from the previous pass first, then the new events; each handler is bounded.
+            for tok in std::mem::take(&mut self.resume) {
+                self.dispatch(tok, 0);
+            }
             for ev in &events[..n] {
                 let (mask, tok) = (ev.events, ev.u64);
                 self.dispatch(tok, mask);
@@ -229,6 +248,12 @@ impl Worker {
             self.idle_timers.pop();
             self.udp_idle_timeout(idx, generation);
         }
+    }
+
+    /// File descriptors held now: listeners, epoll and eventfd, connections, flows, pipes.
+    pub fn fds_in_use(&self) -> usize {
+        let udp_flows = self.active - self.tcp_conns;
+        self.listeners.len() + 2 + 2 * self.tcp_conns + udp_flows + self.pipes.fds()
     }
 
     /// Rate-limited warning for conditions that can repeat on every event (e.g. fd exhaustion).

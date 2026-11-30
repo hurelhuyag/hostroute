@@ -2,9 +2,10 @@
 //! Writes go to a temp file that is renamed over the original, so the running proxy only ever reads complete files
 //! (the rename is also what triggers its reload).
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::mapping::{self, Entry, Table, Target};
@@ -172,15 +173,24 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Writes through a freshly created temp file: unique name, created exclusively, never following a symlink, so
+/// nothing planted in the directory can redirect the write. Renamed over the original once complete.
 fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
-    let tmp = sibling(path, ".tmp");
-    let mut file = File::create(&tmp)?;
-    if let Ok(meta) = fs::metadata(path) {
-        file.set_permissions(meta.permissions())?;
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let tmp = sibling(path, &format!(".{}.{nanos}.tmp", std::process::id()));
+    let mut file =
+        OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
+    let result = (|| {
+        let mode = fs::metadata(path).map_or(0o644, |m| m.permissions().mode() & 0o7777);
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    fs::rename(&tmp, path)?;
+    result?;
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         File::open(dir)?.sync_all()?;
     }
@@ -191,8 +201,8 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    fn temp_file(content: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("hostroute-test-{}", std::process::id()));
+    fn temp_file(test: &str, content: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hostroute-test-{}-{test}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mappings");
         fs::write(&path, content).unwrap();
@@ -204,8 +214,32 @@ mod tests {
     }
 
     #[test]
+    fn edits_never_follow_planted_symlinks() {
+        let path = temp_file("symlinks", "example.com 10.0.0.1\n");
+        let dir = path.parent().unwrap().to_path_buf();
+        let victim = dir.join("victim");
+        fs::write(&victim, "precious\n").unwrap();
+        // The name the old implementation always used, and a few plausible guesses.
+        for name in ["mappings.tmp", ".mappings.tmp", "mappings.lock"] {
+            std::os::unix::fs::symlink(&victim, dir.join(name)).unwrap();
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        add(&path, &args("b.example.com 10.0.0.2")).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "precious\n");
+        assert!(fs::read_to_string(&path).unwrap().contains("b.example.com"));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o7777, 0o640, "mode kept");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".tmp") && n != "mappings.tmp" && n != ".mappings.tmp")
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn add_update_remove() {
-        let path = temp_file("# managed\nold.example.com 10.0.0.1  # keep me\n");
+        let path = temp_file("edits", "# managed\nold.example.com 10.0.0.1  # keep me\n");
         let content = || fs::read_to_string(&path).unwrap();
 
         assert_eq!(

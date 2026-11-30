@@ -15,6 +15,9 @@ pub const V2: u32 = 0x6b33_43cf;
 const SALT_V1: [u8; 20] = *b"\x38\x76\x2c\xf7\xf5\x59\x34\xb3\x4d\x17\x9a\xe6\xa4\xc8\x0c\xad\xcc\xbb\x7f\x0a";
 const SALT_V2: [u8; 20] = *b"\x0d\xed\xe3\xde\xf7\x00\xa6\xdb\x81\x93\x81\xbe\x6e\x26\x9d\xcb\xf9\xbd\x2e\xd9";
 const MAX_CRYPTO: usize = 64 * 1024;
+/// CRYPTO frames kept per flow. Real clients send a handful; the cap bounds bookkeeping and reassembly work for
+/// hostile ones that split the ClientHello into tiny pieces.
+const MAX_FRAGMENTS: usize = 256;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Quic {
@@ -215,8 +218,11 @@ fn frames(mut r: Reader, fragments: &mut Vec<(u64, Vec<u8>)>, total: &mut usize)
                 let offset = r.varint()?;
                 let len = r.varint()? as usize;
                 let data = r.take(len)?;
+                if len == 0 {
+                    continue; // carries nothing; keeping it would only cost memory and sorting
+                }
                 *total += len;
-                if *total > MAX_CRYPTO {
+                if *total > MAX_CRYPTO || fragments.len() >= MAX_FRAGMENTS {
                     return None;
                 }
                 fragments.push((offset, data.to_vec()));
@@ -320,6 +326,41 @@ pub mod tests {
         let mut sniff = Initial::default();
         assert_eq!(sniff.feed(&second), Quic::Need);
         assert_eq!(sniff.feed(&first), Quic::Found(Some("pq.example.com".into())));
+    }
+
+    #[test]
+    fn empty_crypto_frames_cost_nothing() {
+        let hello = client_hello_msg(Some("e.example.com"), 0);
+        let mut frames = [0x06, 0x00, 0x00].repeat(300);
+        frames.extend([0x06, 0x00]);
+        frames.extend(varint(hello.len()));
+        frames.extend(&hello);
+        let mut sniff = Initial::default();
+        assert_eq!(sniff.feed(&protect(V1, b"\x01\x02\x03\x04", 0, frames)), Quic::Found(Some("e.example.com".into())));
+        assert_eq!(sniff.fragments.len(), 1, "empty CRYPTO frames must not be stored");
+    }
+
+    #[test]
+    fn too_many_fragments_are_refused() {
+        let hello = client_hello_msg(Some("f.example.com"), 2000);
+        let mut sniff = Initial::default();
+        let mut result = Quic::Need;
+        let mut offset = 0;
+        for pn in 0..8u8 {
+            let mut frames = Vec::new();
+            while frames.len() < 1000 && offset < hello.len() - 1 {
+                frames.push(0x06);
+                frames.extend(varint(offset));
+                frames.extend([1, hello[offset]]);
+                offset += 1;
+            }
+            result = sniff.feed(&protect(V1, b"\x01\x02\x03\x04", pn, frames));
+            if result != Quic::Need {
+                break;
+            }
+        }
+        assert_eq!(result, Quic::Invalid);
+        assert!(sniff.fragments.len() <= MAX_FRAGMENTS);
     }
 
     #[test]

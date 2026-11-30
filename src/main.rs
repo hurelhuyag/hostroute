@@ -104,7 +104,7 @@ fn run(file: &Path, args: &[String]) -> Result<String, String> {
         udp = vec![SocketAddr::new(any.ip(), 443)];
     }
 
-    sys::raise_nofile_limit();
+    let nofile = sys::raise_nofile_limit();
     let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let table = mapping::Table::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?;
     log!("loaded {} mappings from {}", table.len(), file.display());
@@ -117,6 +117,10 @@ fn run(file: &Path, args: &[String]) -> Result<String, String> {
         .map_err(|e| format!("signalfd: {e}"))?;
 
     let cpus = sys::allowed_cpus();
+    // Each worker gets an equal share of the descriptor limit, minus a reserve for the main thread. Beyond its
+    // share a worker refuses new connections instead of failing inside one.
+    let reserve = (nofile / 4).min(1024);
+    let fd_budget = (nofile - reserve) / cpus.len();
     let mut workers = Vec::new();
     let mut wakes = Vec::new();
     for (i, &cpu) in cpus.iter().enumerate() {
@@ -128,7 +132,7 @@ fn run(file: &Path, args: &[String]) -> Result<String, String> {
         let udp_fds = udp.iter().map(|a| listen(a, true)).collect::<Result<Vec<_>, _>>()?;
         let wake = sys::eventfd().map_err(|e| format!("eventfd: {e}"))?;
         wakes.push(wake.raw());
-        let worker = Worker::new(tcp_fds, udp_fds, wake).map_err(|e| format!("worker setup: {e}"))?;
+        let worker = Worker::new(tcp_fds, udp_fds, wake, fd_budget).map_err(|e| format!("worker setup: {e}"))?;
         let handle = thread::Builder::new()
             .name(format!("worker-{i}"))
             .spawn(move || {
@@ -140,7 +144,7 @@ fn run(file: &Path, args: &[String]) -> Result<String, String> {
     }
     let addrs: Vec<String> =
         tcp.iter().map(|a| format!("tcp {a}")).chain(udp.iter().map(|a| format!("udp {a}"))).collect();
-    log!("listening on {} with {} workers", addrs.join(", "), workers.len());
+    log!("listening on {} with {} workers, {fd_budget} file descriptors each", addrs.join(", "), workers.len());
 
     control(file, text, signals.raw(), &wakes, workers);
     Ok(String::new())

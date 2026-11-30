@@ -26,6 +26,10 @@ use crate::worker::{
 
 /// Datagrams held per flow while waiting for the rest of the ClientHello (real clients need one to three).
 pub const MAX_QUEUED: usize = 8;
+/// Bytes held per pending flow (Initial datagrams are ~1200-1500 bytes, but a UDP datagram can be 64 KB).
+pub const MAX_QUEUED_BYTES: usize = 16 * 1024;
+/// Datagrams handled per listener or flow event before yielding to the event loop.
+const DATAGRAM_BUDGET: usize = 256;
 /// Flows per worker still waiting for their ClientHello. At the cap the oldest is evicted for a new one.
 pub const MAX_PENDING: usize = 1024;
 /// Established flows per worker not yet confirmed (one socket each). At the cap the oldest is evicted, so under a
@@ -48,7 +52,7 @@ pub struct Flow {
 }
 
 enum State {
-    Pending { sniff: Box<quic::Initial>, queued: Vec<Vec<u8>> },
+    Pending { sniff: Box<quic::Initial>, queued: Vec<Vec<u8>>, queued_bytes: usize },
     Up { backend: Fd, check: Check },
 }
 
@@ -57,8 +61,11 @@ enum State {
 enum Check {
     /// Waiting for the backend's first long-header packet, which names the connection ID it chose.
     AwaitReply,
-    /// Waiting for a client packet addressed to that ID (empty ID: any client packet after the reply).
+    /// Waiting for a client packet addressed to that ID.
     AwaitCid(Vec<u8>),
+    /// The backend uses zero-length connection IDs, so there is no ID to prove knowledge of: wait until the
+    /// backend sends 1-RTT data, which it only does once the handshake with a reachable client completed.
+    AwaitOneRtt,
     Confirmed,
 }
 
@@ -92,7 +99,13 @@ impl Worker {
         };
         let mut buf = std::mem::take(&mut self.buf);
         let mut errors = 0;
+        let mut handled = 0;
         while errors < MAX_ERRORS {
+            if handled == DATAGRAM_BUDGET {
+                self.resume.push(token(idx, generation, 0));
+                break;
+            }
+            handled += 1;
             match sys::recv_dgram(lfd, &mut buf) {
                 Ok(None) => break,
                 Ok(Some(d)) => {
@@ -120,7 +133,7 @@ impl Worker {
         let State::Up { backend, check } = &mut f.state else { return false };
         f.last = self.now;
         let confirmed = match check {
-            Check::AwaitCid(cid) if cid.is_empty() || addressed_to(&data[..seg.min(data.len())], cid) => {
+            Check::AwaitCid(cid) if addressed_to(&data[..seg.min(data.len())], cid) => {
                 *check = Check::Confirmed;
                 true
             }
@@ -128,8 +141,7 @@ impl Worker {
         };
         let _ = sys::send_segments(backend.raw(), data, seg, None);
         if confirmed {
-            self.unconfirmed_flows -= 1;
-            self.idle_timers.push(Reverse((self.now + UDP_IDLE_TIMEOUT, idx, generation)));
+            self.confirm(idx, generation);
         }
         true
     }
@@ -140,9 +152,14 @@ impl Worker {
             let result = match self.slab.get_mut(idx, generation) {
                 Some(Entry::Udp(f)) => match &mut f.state {
                     State::Up { .. } => return,
-                    State::Pending { queued, .. } if queued.len() >= MAX_QUEUED => Quic::Invalid,
-                    State::Pending { sniff, queued } => {
+                    State::Pending { queued, queued_bytes, .. }
+                        if queued.len() >= MAX_QUEUED || *queued_bytes + d.len() > MAX_QUEUED_BYTES =>
+                    {
+                        Quic::Invalid
+                    }
+                    State::Pending { sniff, queued, queued_bytes } => {
                         f.last = self.now;
+                        *queued_bytes += d.len();
                         queued.push(d.to_vec());
                         sniff.feed(d)
                     }
@@ -155,7 +172,12 @@ impl Worker {
             self.udp_progress(idx, generation, result);
             return;
         }
-        if self.draining || !quic::is_initial(d) {
+        if self.draining || !quic::is_initial(d) || d.len() > MAX_QUEUED_BYTES {
+            return;
+        }
+        if self.fds_in_use() + 1 > self.fd_budget {
+            let budget = self.fd_budget;
+            self.warn(format_args!("at the file descriptor limit ({budget} per worker): dropping new QUIC flows"));
             return;
         }
         let mut sniff = Box::<quic::Initial>::default();
@@ -167,7 +189,7 @@ impl Worker {
             let Some((_, old, old_gen)) = self.pending_timers.pop_front() else { break };
             self.udp_pending_timeout(old, old_gen);
         }
-        let state = State::Pending { sniff, queued: vec![d.to_vec()] };
+        let state = State::Pending { sniff, queued: vec![d.to_vec()], queued_bytes: d.len() };
         let flow = Box::new(Flow { key, listener, reply_to, last: self.now, state });
         let (idx, generation) = self.slab.insert(Entry::Udp(flow));
         self.flows.insert(key, (idx, generation));
@@ -200,12 +222,16 @@ impl Worker {
 
     fn establish(&mut self, idx: usize, generation: u32, host: Option<&str>) -> Option<()> {
         let target = self.table.get().lookup(host, Proto::Tls)?;
+        if self.fds_in_use() + 1 > self.fd_budget {
+            return None;
+        }
         while self.unconfirmed_flows >= MAX_UNCONFIRMED {
             let Some((_, old, old_gen)) = self.unconfirmed_timers.pop_front() else { break };
             self.udp_unconfirmed_timeout(old, old_gen);
         }
         let Some(Entry::Udp(f)) = self.slab.get_mut(idx, generation) else { return None };
-        let backend = sys::udp_flow_backend(f.key.0, target).ok()?;
+        let (backend, transparent) = sys::udp_flow_backend(f.key.0, target).ok()?;
+        let client = f.key.0;
         self.ep.add(backend.raw(), sys::EV_R, token(idx, generation, 1)).ok()?;
         if let State::Pending { queued, .. } = &f.state {
             for d in queued {
@@ -222,7 +248,19 @@ impl Worker {
             MAX_UNCONFIRMED,
             |i, g| matches!(slab.get(i, g), Some(Entry::Udp(f)) if f.unconfirmed()),
         );
+        if !transparent {
+            self.warn(format_args!(
+                "{client} reached backend {target} from the proxy's own address (different IP version): give the \
+                 backend an address of the client's family so it sees client IPs"
+            ));
+        }
         Some(())
+    }
+
+    /// The client proved it receives the backend's packets: the flow now lives until it goes idle.
+    fn confirm(&mut self, idx: usize, generation: u32) {
+        self.unconfirmed_flows -= 1;
+        self.idle_timers.push(Reverse((self.now + UDP_IDLE_TIMEOUT, idx, generation)));
     }
 
     /// Backend -> client.
@@ -232,17 +270,32 @@ impl Worker {
         let from = backend.raw();
         let mut errors = 0;
         let mut relayed = false;
+        let mut confirmed = false;
+        let mut handled = 0;
         while errors < MAX_ERRORS {
+            if handled == DATAGRAM_BUDGET {
+                self.resume.push(token(idx, generation, 1));
+                break;
+            }
+            handled += 1;
             match sys::recv_dgram(from, &mut self.buf) {
                 Ok(None) => break,
                 Ok(Some(d)) if d.len == 0 => {}
                 Ok(Some(d)) => {
                     errors = 0;
                     relayed = true;
-                    if *check == Check::AwaitReply
-                        && let Some(cid) = backend_cid(&self.buf[..d.seg.min(d.len)])
-                    {
-                        *check = Check::AwaitCid(cid.to_vec());
+                    let first = &self.buf[..d.seg.min(d.len)];
+                    match check {
+                        Check::AwaitReply => match backend_cid(first) {
+                            Some([]) => *check = Check::AwaitOneRtt,
+                            Some(cid) => *check = Check::AwaitCid(cid.to_vec()),
+                            None => {}
+                        },
+                        Check::AwaitOneRtt if first.first().is_some_and(|b| b & 0x80 == 0) => {
+                            *check = Check::Confirmed;
+                            confirmed = true;
+                        }
+                        _ => {}
                     }
                     let _ = sys::send_segments(f.listener, &self.buf[..d.len], d.seg, Some(f.reply_to));
                 }
@@ -251,6 +304,9 @@ impl Worker {
         }
         if relayed {
             f.last = self.now;
+        }
+        if confirmed {
+            self.confirm(idx, generation);
         }
     }
 

@@ -208,4 +208,33 @@ BYTES=$((HEAPS[7] - HEAPS[1]))
 
 kill -0 $PROXY && pass "proxy survived everything" || fail "proxy died"
 echo "final: fds=$(fds) rss=$(rss_mb)MB"
+
+# Descriptor exhaustion: a proxy with a tiny limit, pushed far past it. It must refuse the excess promptly (reset),
+# never fail mid-connection or exceed its limit, and serve again once the load is gone.
+kill -KILL $PROXY
+wait $PROXY 2> /dev/null
+(
+    ulimit -n 600
+    exec setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=$CAPS --ambient-caps=$CAPS \
+        --bounding-set=$CAPS $BIN run -f "$MAP" > /tmp/sni/proxy-small.log 2>&1
+) &
+PROXY=$!
+for _ in $(seq 50); do grep -q listening /tmp/sni/proxy-small.log && break; sleep 0.1; done
+grep -o '[0-9]* file descriptors each' /tmp/sni/proxy-small.log
+sampler_start
+in_client python3 /work/tests/bench/idle.py 198.51.100.1 300 > /tmp/sni/idle-small.out 2>&1 &
+HOLD=$!
+for _ in $(seq 300); do grep -q held /tmp/sni/idle-small.out && break; sleep 0.1; done
+sleep 1
+sampler_stop
+kill $HOLD 2> /dev/null
+wait $HOLD 2> /dev/null
+grep -q held /tmp/sni/idle-small.out && pass "300 connections against a 600-descriptor proxy: excess refused promptly" \
+    || fail "connections against a tiny limit hung: $(tail -2 /tmp/sni/idle-small.out)"
+[ "$PEAK_FDS" -lt 600 ] && pass "  stayed under its limit (peak fds $PEAK_FDS)" || fail "  peak fds $PEAK_FDS >= 600"
+grep -q 'file descriptor limit' /tmp/sni/proxy-small.log && pass "  reported the limit" || fail "  no limit warning logged"
+kill -0 $PROXY 2> /dev/null && pass "  survived" || fail "  died: $(tail -3 /tmp/sni/proxy-small.log)"
+sleep 1
+check "  serves again after the load" "peer=198.51.100.2 backend=10.10.0.5:443" \
+    in_client curl -sk --max-time 5 --resolve www.example.test:443:198.51.100.1 https://www.example.test/
 exit $FAILED

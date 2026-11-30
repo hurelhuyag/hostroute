@@ -104,6 +104,14 @@ host**. This holds when the proxy runs on the host the backends live on:
 deliver replies addressed to client IPs to the proxy's sockets instead of forwarding them. Needs
 `CAP_NET_ADMIN`.
 
+**Give backends addresses in both IP versions.** The proxy can only connect from the client's own address when
+the backend has an address of the same version. An IPv6 visitor to an IPv4-only backend still gets through, but
+that backend sees the proxy's address instead, and the proxy logs a warning naming it. LXD bridges give
+containers IPv6 by default.
+
+The service runs as an unprivileged dynamic user with only `CAP_NET_ADMIN` (transparent sockets) and
+`CAP_NET_BIND_SERVICE` (ports 80 and 443), sandboxed by systemd. Only the routing helper runs as root.
+
 ## How it works
 
 - One event loop per CPU, pinned. Each has its own `SO_REUSEPORT` listeners, steered by `SO_INCOMING_CPU`.
@@ -113,7 +121,9 @@ deliver replies addressed to client IPs to the proxy's sockets instead of forwar
      request headers, even when they span several TLS records or reads.
   2. It connects to the backend with `IP_TRANSPARENT` from the client's IP and replays those bytes.
   3. From then on `splice(2)` moves data through a pipe in each direction, so payload never enters user space.
-     FIN and RST are propagated.
+     Each direction closes on its own (half-close, like HAProxy and Envoy; nginx needs `proxy_half_close on`):
+     a FIN is forwarded only after the data before it, and the other direction stays open. A reset is forwarded
+     as a reset.
 - QUIC:
   1. It decrypts the client Initial packets (v1 and v2; the keys are public, RFC 9001/9369), reassembling CRYPTO
      frames across datagrams.
@@ -125,13 +135,16 @@ deliver replies addressed to client IPs to the proxy's sockets instead of forwar
 - The mapping is swapped atomically. Workers check a generation counter and do not lock on the hot path.
 
 Timeouts: 10 s for a TCP client to send its first bytes and for the backend to accept. 5 s for a QUIC
-ClientHello. UDP flows end after 300 s of silence, or 30 s while the proxy is draining.
+ClientHello. UDP flows end after 300 s of silence, or 30 s while the proxy is draining. Relayed TCP connections
+have no idle timeout, like NAT: a quiet WebSocket stays up for as long as both ends keep it. A peer that vanishes
+is detected by TCP keepalive after about 7 minutes.
 
 ## Hostile traffic
 
-- **Malformed input:** connections whose first bytes are not a routable ClientHello or request head are closed
-  without a byte sent back. The proxy never answers a UDP datagram on its own, so it cannot be used for
-  reflection or amplification.
+- **Refused connections are reset (RST), never answered.** This covers an unknown name, malformed first bytes,
+  a timeout, and an unreachable backend. Not a byte is sent back, and unlike a normal close, a reset leaves no
+  TIME_WAIT socket on the proxy, so scanners cannot pile those up. The proxy never answers a UDP datagram on its
+  own either, so it cannot be used for reflection or amplification.
 - **Slow clients:** a TCP client gets 10 s and 64 reads to deliver its first bytes. Clients that connect and
   send nothing are held by the kernel (`TCP_DEFER_ACCEPT`), not the proxy. SYN floods are the kernel's job
   (syncookies).
@@ -140,8 +153,20 @@ ClientHello. UDP flows end after 300 s of silence, or 30 s while the proxy is dr
   client that really receives the backend's replies knows. Unconfirmed flows live 10 s. Each worker keeps at
   most 2048 unconfirmed and 1024 incomplete flows, evicting the oldest, so under a flood real clients still
   get through.
-- **Memory:** every queue is bounded. Timer queues drop entries of finished flows once they exceed twice the
-  number that can be live.
+- **Exhaustion:** each worker gets an equal share of the file descriptor limit (`LimitNOFILE`). At its share it
+  resets new connections and drops new QUIC flows, and logs that it is at the limit. A connection is refused at
+  the door; it never fails halfway because a pipe or backend socket could not be opened.
+- **Fairness:** every handler has a work budget (connections accepted, datagrams read, bytes moved per call).
+  Leftover work resumes on the next pass, so one flood or one fast connection cannot stall the other
+  connections or the timers of its worker.
+- **Memory:** every queue is bounded, including what an unfinished QUIC handshake may buffer (16 KB, 256 CRYPTO
+  fragments). Timer queues drop entries of finished flows once they exceed twice the number that can be live.
+- **Ambiguous HTTP is refused**, not guessed at, because a backend could read it differently than the proxy
+  does: a second `Host` header, whitespace before a header colon, folded header lines, an invalid host, or a
+  request line naming another host than `Host`.
+
+hostroute routes by the name the client asks for; it does not authenticate or authorize anyone. Put an
+internal service in the mapping file only if its backend does its own access control.
 
 ## Benchmark
 
@@ -208,6 +233,7 @@ Setup, reproducible with `tests/bench/run.sh` (`PROXY_CORES`, `ROUNDS`, `DURATIO
 cargo test                    # unit tests and mutation fuzzing of every parser (FUZZ_SCALE=300 for a deep run)
 tests/e2e/run.sh              # Docker (privileged): real namespaces, nftables, TLS/HTTP/QUIC/IPv6, reload, drain
 tests/e2e/run.sh torture      # attacks under load, with socket and exact live-heap leak checks
+tests/e2e/run.sh systemd      # the shipped unit under a real systemd: unprivileged, sandboxed, reload, stop
 tests/bench/run.sh            # benchmark against nginx and HAProxy (see Benchmark)
 ```
 

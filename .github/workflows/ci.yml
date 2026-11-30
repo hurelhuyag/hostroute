@@ -22,7 +22,7 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
       - run: cargo fmt --check
@@ -31,10 +31,20 @@ jobs:
         run: cargo test --locked
       - run: cargo build --locked --release
 
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo install cargo-audit --locked --version 0.23.0
+      - name: Known vulnerabilities in dependencies (RustSec)
+        run: cargo audit
+
   msrv:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Toolchain (rust-version from Cargo.toml)
         run: |
           msrv=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')
@@ -46,11 +56,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: End-to-end (privileged container, real namespaces and nftables)
         run: tests/e2e/run.sh
+      - name: Shipped systemd unit under a real systemd
+        run: tests/e2e/run.sh systemd
 
   deep:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -58,7 +70,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: Deep fuzz (overflow checks on)

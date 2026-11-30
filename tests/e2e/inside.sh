@@ -5,8 +5,12 @@ example.test, www.example.test   10.10.0.5
 api.example.test                 10.10.0.6 8080 8443
 *.wild.example.test   10.10.0.5
 quic.example.test     10.10.0.5
-v6.example.test       2001:db8:2::5"
+v6.example.test       2001:db8:2::5
+halfclose.example.test 10.10.0.7 7080 7443"
 . /work/tests/e2e/setup.sh
+ip netns exec backend python3 /work/tests/e2e/halfclose.py server /tmp/sni/halfclose.log > /tmp/sni/halfclose.out 2>&1 &
+for _ in $(seq 50); do grep -q ready /tmp/sni/halfclose.out && break; sleep 0.1; done
+HC="python3 /work/tests/e2e/halfclose.py client"
 
 H="--resolve www.example.test:80:198.51.100.1 --resolve www.example.test:443:198.51.100.1"
 H="$H --resolve api.example.test:80:198.51.100.1 --resolve api.example.test:443:198.51.100.1"
@@ -26,6 +30,33 @@ in_client $CURL https://nope.example.test/ > /dev/null && fail "unknown SNI is r
 in_client $CURL http://nope.example.test/ > /dev/null && fail "unknown Host is refused" || pass "unknown Host is refused"
 check "ipv6 transparent" "peer=2001:db8:1::2 backend=2001:db8:2::5:80" \
     in_client curl -sg --max-time 10 --resolve 'v6.example.test:80:[2001:db8:1::1]' http://v6.example.test/
+
+# Half-close: each direction ends on its own, and a FIN never overtakes data still in flight.
+check "half-close: client FIN with its first bytes, reply after EOF" "ok" in_client $HC A 1000
+check "half-close: 50 MB then FIN, backend gets every byte before EOF" "ok" in_client $HC A 50000000
+got=$(in_client $HC B 20000000)
+sleep 0.5
+check "half-close: backend FIN first, client keeps sending" "${got#sent }" sh -c "tail -1 /tmp/sni/halfclose.log | cut -d' ' -f2-"
+check "backend reset reaches the client as a reset" "reset" in_client $HC R
+
+# Refused connections are reset, so they leave no TIME_WAIT socket on the proxy.
+tw() { ss -Htan state time-wait '( sport = :443 or sport = :80 )' | wc -l; }
+TW0=$(tw)
+in_client python3 -c "
+import socket, sys
+sys.path.insert(0, '/work/tests/e2e')
+from attack import client_hello, tls_records
+hello = tls_records(client_hello('nope.example.test'))
+for _ in range(200):
+    s = socket.create_connection(('198.51.100.1', 443))
+    s.sendall(hello)
+    try:
+        s.recv(1)
+    except OSError:
+        pass
+    s.close()
+"
+check "200 refused connections leave no TIME_WAIT on the proxy" "0" sh -c "echo \$((\$(ss -Htan state time-wait '( sport = :443 or sport = :80 )' | wc -l) - $TW0))"
 
 N=300000000
 check "300 MB download over tls (splice path)" "$(pattern_sha $N)" bash -c \

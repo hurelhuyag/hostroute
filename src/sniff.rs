@@ -105,6 +105,10 @@ fn hostname(raw: &[u8]) -> Option<String> {
     valid_name(s).then(|| s.to_ascii_lowercase())
 }
 
+/// Routes plain HTTP/1.x by the request's host, strictly (RFC 9112): the whole header block must be present, and
+/// anything a backend could read differently than the proxy does is refused rather than guessed at: a second Host
+/// header, whitespace before a header's colon, folded header lines, an invalid host, or a request line naming
+/// another host than the Host header.
 fn http(buf: &[u8]) -> Sniff {
     let start = buf.iter().position(|&b| b != b'\r' && b != b'\n').unwrap_or(buf.len());
     let mut rest = &buf[start..];
@@ -113,35 +117,94 @@ fn http(buf: &[u8]) -> Sniff {
         Some(b) if !b.is_ascii_uppercase() => return Sniff::Invalid,
         _ => {}
     }
+    let mut target_host = None;
+    let mut host = None;
     let mut request_line = true;
     loop {
         let Some(nl) = rest.iter().position(|&b| b == b'\n') else { return Sniff::Incomplete };
         let line = rest[..nl].strip_suffix(b"\r").unwrap_or(&rest[..nl]);
         rest = &rest[nl + 1..];
         if request_line {
-            if !line.windows(6).any(|w| w == b" HTTP/") {
+            let mut parts = line.split(|&b| b == b' ');
+            let (Some(method), Some(target), Some(version), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return Sniff::Invalid;
+            };
+            if !method.iter().all(u8::is_ascii_uppercase) || !version.starts_with(b"HTTP/") {
                 return Sniff::Invalid;
             }
+            match request_target_host(method, target) {
+                Ok(h) => target_host = h,
+                Err(()) => return Sniff::Invalid,
+            }
             request_line = false;
-        } else if line.is_empty() {
-            return Sniff::Found(Proto::Http, None);
-        } else if line.len() >= 5 && line[..5].eq_ignore_ascii_case(b"host:") {
-            return Sniff::Found(Proto::Http, host_header(line[5..].trim_ascii()));
+            continue;
         }
+        if line.is_empty() {
+            break;
+        }
+        if line[0] == b' ' || line[0] == b'\t' {
+            return Sniff::Invalid; // obsolete line folding
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else { return Sniff::Invalid };
+        let name = &line[..colon];
+        if name.is_empty() || name.iter().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+            return Sniff::Invalid;
+        }
+        if name.eq_ignore_ascii_case(b"host") {
+            if host.is_some() {
+                return Sniff::Invalid;
+            }
+            let Some(h) = host_header(line[colon + 1..].trim_ascii()) else { return Sniff::Invalid };
+            host = Some(h);
+        }
+    }
+    match (host, target_host) {
+        (Some(h), Some(t)) if h != t => Sniff::Invalid,
+        (Some(h), _) | (None, Some(h)) => Sniff::Found(Proto::Http, Some(h)),
+        (None, None) => Sniff::Found(Proto::Http, None),
     }
 }
 
-fn host_header(value: &[u8]) -> Option<String> {
-    let host = if value.first() == Some(&b'[') {
-        &value[1..value.iter().position(|&b| b == b']')?]
-    } else {
-        value.split(|&b| b == b':').next()?
-    };
-    let s = std::str::from_utf8(host).ok()?.to_ascii_lowercase();
-    if s.parse::<std::net::Ipv6Addr>().is_ok() {
-        return Some(s);
+/// The host a request line names itself: `CONNECT host:port`, or the authority of an absolute-form target
+/// (`GET http://host/path`). `Ok(None)` for origin-form (`/path`) and `*`.
+fn request_target_host(method: &[u8], target: &[u8]) -> Result<Option<String>, ()> {
+    if method == b"CONNECT" {
+        return host_header(target).map(Some).ok_or(());
     }
-    hostname(s.as_bytes())
+    if target.first() == Some(&b'/') || target == b"*" {
+        return Ok(None);
+    }
+    let sep = target.windows(3).position(|w| w == b"://").ok_or(())?;
+    if sep == 0 || !target[..sep].iter().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(b)) {
+        return Err(());
+    }
+    let after = &target[sep + 3..];
+    let authority = &after[..after.iter().position(|b| b"/?#".contains(b)).unwrap_or(after.len())];
+    if authority.contains(&b'@') {
+        return Err(()); // userinfo: a classic way to make two parsers disagree on the host
+    }
+    host_header(authority).map(Some).ok_or(())
+}
+
+/// Parses `host[:port]` or `[v6]:port`; the port, if present, must be digits. Returns the lowercase host.
+fn host_header(value: &[u8]) -> Option<String> {
+    let (host, port) = if value.first() == Some(&b'[') {
+        let end = value.iter().position(|&b| b == b']')?;
+        let rest = &value[end + 1..];
+        let port = if rest.is_empty() { &[][..] } else { rest.strip_prefix(b":")? };
+        let v6 = std::str::from_utf8(&value[1..end]).ok()?.to_ascii_lowercase();
+        v6.parse::<std::net::Ipv6Addr>().ok()?;
+        (v6, port)
+    } else {
+        let (host, port) = match value.iter().position(|&b| b == b':') {
+            Some(i) => (&value[..i], &value[i + 1..]),
+            None => (value, &[][..]),
+        };
+        (hostname(host)?, port)
+    };
+    (port.len() <= 5 && port.iter().all(u8::is_ascii_digit)).then_some(host)
 }
 
 pub struct Reader<'a>(pub &'a [u8]);
@@ -273,6 +336,47 @@ pub mod tests {
         );
         assert_eq!(detect(b"GET / HTTP/1.0\r\n\r\n"), Sniff::Found(Proto::Http, None));
         assert_eq!(detect(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), Sniff::Found(Proto::Http, None));
+        assert_eq!(
+            detect(b"GET / HTTP/1.1\r\nX-Host: evil.test\r\nHost: a.test\r\n\r\nHost: b.test"),
+            found_http("a.test")
+        );
+    }
+
+    fn found_http(host: &str) -> Sniff {
+        Sniff::Found(Proto::Http, Some(host.into()))
+    }
+
+    #[test]
+    fn http_request_line_host() {
+        assert_eq!(detect(b"GET http://A.test/x HTTP/1.1\r\nHost: a.test\r\n\r\n"), found_http("a.test"));
+        assert_eq!(detect(b"GET http://a.test:8080/x?y HTTP/1.0\r\n\r\n"), found_http("a.test"));
+        assert_eq!(detect(b"CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\n\r\n"), found_http("a.test"));
+        assert_eq!(detect(b"OPTIONS * HTTP/1.1\r\nHost: a.test\r\n\r\n"), found_http("a.test"));
+    }
+
+    #[test]
+    fn http_ambiguity_is_refused() {
+        let refused: [&[u8]; 14] = [
+            b"GET / HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.test\r\nhOsT: a.test\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost : a.test\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.test\r\n b.test\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: evil@a.test\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.test:80x\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: [::1]junk\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost:\r\n\r\n",
+            b"GET http://b.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+            b"GET http://user@a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+            b"GET a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+            b"GET  / HTTP/1.1\r\nHost: a.test\r\n\r\n",
+            b"GET / HTTP/1.1\r\nno-colon-here\r\n\r\n",
+            b"Get / HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        ];
+        for req in refused {
+            assert_eq!(detect(req), Sniff::Invalid, "{}", String::from_utf8_lossy(req));
+        }
+        // Routing waits for the end of the header block, so a later duplicate cannot slip past.
+        assert_eq!(detect(b"GET / HTTP/1.1\r\nHost: a.test\r\n"), Sniff::Incomplete);
     }
 
     #[test]

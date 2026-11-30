@@ -64,9 +64,17 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj 
     -keyout /tmp/sni/key.pem -out /tmp/sni/cert.pem 2>/dev/null
 ip netns exec backend python3 /work/tests/e2e/backend.py /tmp/sni/cert.pem /tmp/sni/key.pem > /tmp/sni/backend.log 2>&1 &
 printf '%s\n' "$MAPPINGS" > "$MAP"
-$BIN run -f "$MAP" > /tmp/sni/proxy.log 2>&1 &
+# Run the proxy the way the systemd unit does: unprivileged, with only CAP_NET_ADMIN and CAP_NET_BIND_SERVICE.
+CAPS=-all,+net_admin,+net_bind_service
+setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=$CAPS --ambient-caps=$CAPS --bounding-set=$CAPS \
+    $BIN run -f "$MAP" > /tmp/sni/proxy.log 2>&1 &
 PROXY=$!
 for _ in $(seq 300); do grep -q ready /tmp/sni/backend.log && grep -q listening /tmp/sni/proxy.log && break; sleep 0.1; done
 grep -q ready /tmp/sni/backend.log || { echo "backends did not start"; cat /tmp/sni/backend.log; exit 1; }
 grep -q listening /tmp/sni/proxy.log || { echo "proxy did not start"; cat /tmp/sni/proxy.log; exit 1; }
+# Effective capabilities must be exactly CAP_NET_BIND_SERVICE (bit 10) and CAP_NET_ADMIN (bit 12), uid nobody.
+read -r _ uid _ < <(grep '^Uid:' /proc/$PROXY/status)
+capeff=$(awk '/^CapEff:/{print $2}' /proc/$PROXY/status)
+[ "$uid" = 65534 ] && [ "$capeff" = 0000000000001400 ] \
+    || { echo "proxy runs with uid $uid capabilities $capeff, expected 65534 / 0000000000001400"; exit 1; }
 set +e

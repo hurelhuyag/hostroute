@@ -3,6 +3,9 @@
 //! than splice's fixed cost for a few hundred bytes); once a direction carries bulk data it switches to splice(2)
 //! and its payload stops entering user space. Pipes are taken from a per-worker pool only while data is in
 //! flight, so idle connections hold nothing but their two sockets.
+//!
+//! Isolation between connections rests on one invariant: a pipe goes back to the pool only when it is known to be
+//! empty (`pending == 0`, every splice in and out accounted for) and its connection ended cleanly.
 
 use std::io;
 use std::net::SocketAddr;
@@ -13,12 +16,22 @@ use crate::sniff::{self, Sniff};
 use crate::sys::{self, Epoll, Fd};
 use crate::worker::{Entry, HANDSHAKE_TIMEOUT, Worker, token};
 
-/// Default pipe capacity (16 pages).
+/// Default pipe capacity (16 pages). Pipes can be smaller (the kernel shrinks new pipes once a user exceeds
+/// `fs.pipe-user-pages-soft`); splice then simply moves less per call.
 const PIPE_CAP: usize = 64 * 1024;
 /// Largest read copied through the worker's buffer. A read that fills it marks the direction as bulk (splice from
 /// then on); a splice that returns less than this switches it back to copying.
 const COPY_CHUNK: usize = 16 * 1024;
-const PIPE_POOL_MAX: usize = 1024;
+/// Free pipes kept per worker. Small on purpose: every pipe, used or not, counts against the per-user pipe budget
+/// (`fs.pipe-user-pages-soft`, 1024 full-size pipes), beyond which the kernel only hands out 2-page pipes.
+const PIPE_POOL_MAX: usize = 64;
+/// Moves through one direction per call before yielding to the event loop, so one fast connection cannot keep a
+/// worker from its other connections and timers. Work left over is resumed on the next loop pass.
+const PUMP_ROUNDS: usize = 16;
+/// Connections accepted per listener event before yielding.
+const ACCEPT_BUDGET: usize = 64;
+/// File descriptors a connection may hold at most: two sockets and a pipe (two fds) per direction.
+pub const CONN_FDS: usize = 6;
 /// Reads allowed before the first bytes must be routable. Real clients deliver a ClientHello or request head in
 /// a few segments; a client trickling bytes would otherwise make every read re-parse the whole buffer.
 pub const MAX_SNIFF_READS: u8 = 64;
@@ -33,24 +46,67 @@ enum Phase {
     Relay,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Outcome {
     Keep,
     Close,
-    /// Close with RST so the peer learns the other side failed.
+    /// Close with RST. Used when a relay fails, so the peer learns the other side failed, and for every
+    /// connection the proxy refuses (unknown name, unroutable first bytes, timeout, backend down): a reset frees
+    /// the socket at once, where a FIN would leave it in TIME_WAIT for a minute per refused connection.
     Abort,
 }
 
-/// One direction of the relay: source socket -> (scratch buffer or pipe) -> destination socket.
+/// Free pipes of one worker, and how many its connections currently hold.
+#[derive(Default)]
+pub struct PipePool {
+    free: Vec<(Fd, Fd)>,
+    held: usize,
+}
+
+impl PipePool {
+    fn take(&mut self) -> io::Result<(Fd, Fd)> {
+        let pipe = match self.free.pop() {
+            Some(pipe) => pipe,
+            None => sys::pipe()?,
+        };
+        self.held += 1;
+        Ok(pipe)
+    }
+
+    /// Takes back a pipe a connection held. Only an empty pipe from a cleanly ended transfer may be reused.
+    fn give(&mut self, pipe: (Fd, Fd), reusable: bool) {
+        self.held -= 1;
+        if reusable && self.free.len() < PIPE_POOL_MAX {
+            self.free.push(pipe);
+        }
+    }
+
+    pub fn fds(&self) -> usize {
+        2 * (self.free.len() + self.held)
+    }
+}
+
+/// One direction of the relay: source socket -> (copy, parked bytes, or pipe) -> destination socket.
+/// At most one of `parked` and the pipe holds data at a time, so ordering is preserved.
 #[derive(Default)]
 struct Dir {
-    /// Held only while `pending > 0` (or while the pool is full).
+    /// Held only while `pending > 0`.
     pipe: Option<(Fd, Fd)>,
     /// Bytes sitting in the pipe.
     pending: usize,
+    /// Copied bytes the destination has not taken yet (at most `COPY_CHUNK`), sent before anything else.
+    parked: Vec<u8>,
     bulk: bool,
     eof: bool,
     done: bool,
+}
+
+impl Dir {
+    fn release(&mut self, pool: &mut PipePool, reusable: bool) {
+        if let Some(pipe) = self.pipe.take() {
+            pool.give(pipe, reusable && self.pending == 0);
+        }
+    }
 }
 
 pub struct Conn {
@@ -69,6 +125,8 @@ pub struct Conn {
     /// The peer has closed or failed (EPOLLRDHUP/HUP/ERR seen): read on until EOF instead of trusting short reads.
     client_hup: bool,
     backend_hup: bool,
+    /// Set when the backend could not be reached from the client's own address (address families differ).
+    not_transparent: Option<SocketAddr>,
     up: Dir,
     down: Dir,
 }
@@ -79,7 +137,7 @@ impl Worker {
             Some(Entry::TcpListen(l)) => l.fd.raw(),
             _ => return,
         };
-        loop {
+        for _ in 0..ACCEPT_BUDGET {
             let (client, peer) = match sys::accept(lfd) {
                 Ok(Some(accepted)) => accepted,
                 Ok(None) => return,
@@ -92,6 +150,12 @@ impl Worker {
                     }
                 },
             };
+            if self.fds_in_use() + CONN_FDS > self.fd_budget {
+                let budget = self.fd_budget;
+                self.warn(format_args!("at the file descriptor limit ({budget} per worker): refusing new connections"));
+                sys::linger0(client.raw());
+                continue;
+            }
             sys::tune_tcp(client.raw());
             let raw = client.raw();
             let conn = Box::new(Conn {
@@ -109,6 +173,7 @@ impl Worker {
                 backend_wr: false,
                 client_hup: false,
                 backend_hup: false,
+                not_transparent: None,
                 up: Dir::default(),
                 down: Dir::default(),
             });
@@ -118,6 +183,7 @@ impl Worker {
                 continue;
             }
             self.active += 1;
+            self.tcp_conns += 1;
             self.handshake_timers.push_back((self.now + HANDSHAKE_TIMEOUT, cidx, cgen));
             let slab = &self.slab;
             Worker::compact(
@@ -127,6 +193,8 @@ impl Worker {
             );
             self.tcp_event(cidx, cgen, 0, 0);
         }
+        // Budget spent with connections possibly still queued: come back on the next loop pass.
+        self.resume.push(token(idx, generation, 0));
     }
 
     pub(crate) fn tcp_event(&mut self, idx: usize, generation: u32, side: u64, mask: u32) {
@@ -144,9 +212,18 @@ impl Worker {
             c.backend_hup |= hup;
         }
         let tok = token(idx, generation, 1);
-        let outcome = drive(c, &self.ep, &mut self.table, &mut self.pipes, &mut self.buf, tok);
+        let (outcome, more) = drive(c, &self.ep, &mut self.table, &mut self.pipes, &mut self.buf, tok);
+        let fallback = c.not_transparent.take().map(|target| (c.peer, target));
+        if let Some((peer, target)) = fallback {
+            self.warn(format_args!(
+                "{peer} reached backend {target} from the proxy's own address (different IP version): give the \
+                 backend an address of the client's family so it sees client IPs"
+            ));
+        }
         if outcome != Outcome::Keep {
             self.close_tcp(idx, outcome);
+        } else if more {
+            self.resume.push(token(idx, generation, 0));
         }
     }
 
@@ -154,61 +231,59 @@ impl Worker {
         if let Some(Entry::Tcp(c)) = self.slab.get_mut(idx, generation)
             && c.phase != Phase::Relay
         {
-            self.close_tcp(idx, Outcome::Close);
+            self.close_tcp(idx, Outcome::Abort);
         }
     }
 
     fn close_tcp(&mut self, idx: usize, how: Outcome) {
         let Some(Entry::Tcp(mut c)) = self.slab.remove(idx) else { return };
         self.active -= 1;
+        self.tcp_conns -= 1;
         if how == Outcome::Abort {
             sys::linger0(c.client.raw());
             if let Some(b) = &c.backend {
                 sys::linger0(b.raw());
             }
         }
-        for dir in [&mut c.up, &mut c.down] {
-            if let Some(pipe) = dir.pipe.take()
-                && dir.pending == 0
-                && self.pipes.len() < PIPE_POOL_MAX
-            {
-                self.pipes.push(pipe);
-            }
-        }
+        // After a failure nothing is known about what a pipe still holds: never reuse it.
+        let clean = how == Outcome::Close;
+        c.up.release(&mut self.pipes, clean);
+        c.down.release(&mut self.pipes, clean);
     }
 }
 
+/// Returns the outcome and whether work was left undone for lack of budget.
 fn drive(
     c: &mut Conn,
     ep: &Epoll,
     table: &mut mapping::Cached,
-    pipes: &mut Vec<(Fd, Fd)>,
+    pipes: &mut PipePool,
     scratch: &mut [u8],
     btok: u64,
-) -> Outcome {
+) -> (Outcome, bool) {
     loop {
         match c.phase {
-            Phase::Sniff => return sniff(c, ep, table, scratch, btok),
+            Phase::Sniff => return (sniff(c, ep, table, scratch, btok), false),
             Phase::Connecting => {
                 if !c.backend_wr {
-                    return Outcome::Keep;
+                    return (Outcome::Keep, false);
                 }
                 let backend = c.backend.as_ref().expect("connecting has a backend").raw();
                 match sys::get_int(backend, libc::SOL_SOCKET, libc::SO_ERROR) {
                     Ok(0) => c.phase = Phase::Flushing,
-                    _ => return Outcome::Close,
+                    _ => return (Outcome::Abort, false),
                 }
             }
             Phase::Flushing => {
                 let backend = c.backend.as_ref().expect("flushing has a backend").raw();
                 while c.sent < c.buf.len() {
                     if !c.backend_wr {
-                        return Outcome::Keep;
+                        return (Outcome::Keep, false);
                     }
                     match sys::send(backend, &c.buf[c.sent..]) {
                         Ok(n) => c.sent += n,
                         Err(e) if sys::would_block(&e) => c.backend_wr = false,
-                        Err(_) => return Outcome::Abort,
+                        Err(_) => return (Outcome::Abort, false),
                     }
                 }
                 c.buf = Vec::new();
@@ -217,28 +292,14 @@ fn drive(
             Phase::Relay => {
                 let client = c.client.raw();
                 let backend = c.backend.as_ref().expect("relaying has a backend").raw();
-                let up = pump(
-                    &mut c.up,
-                    client,
-                    backend,
-                    (&mut c.client_rd, c.client_hup),
-                    &mut c.backend_wr,
-                    pipes,
-                    scratch,
-                );
-                let down = pump(
-                    &mut c.down,
-                    backend,
-                    client,
-                    (&mut c.backend_rd, c.backend_hup),
-                    &mut c.client_wr,
-                    pipes,
-                    scratch,
-                );
+                let src = (&mut c.client_rd, c.client_hup);
+                let up = pump(&mut c.up, client, backend, src, &mut c.backend_wr, pipes, scratch);
+                let src = (&mut c.backend_rd, c.backend_hup);
+                let down = pump(&mut c.down, backend, client, src, &mut c.client_wr, pipes, scratch);
                 return match (up, down) {
-                    (Ok(()), Ok(())) if c.up.done && c.down.done => Outcome::Close,
-                    (Ok(()), Ok(())) => Outcome::Keep,
-                    _ => Outcome::Abort,
+                    (Ok(_), Ok(_)) if c.up.done && c.down.done => (Outcome::Close, false),
+                    (Ok(a), Ok(b)) => (Outcome::Keep, a || b),
+                    _ => (Outcome::Abort, false),
                 };
             }
         }
@@ -249,14 +310,15 @@ fn sniff(c: &mut Conn, ep: &Epoll, table: &mut mapping::Cached, scratch: &mut [u
     let (proto, host) = loop {
         match sniff::detect(&c.buf) {
             Sniff::Found(proto, host) => break (proto, host),
-            Sniff::Invalid => return Outcome::Close,
-            Sniff::Incomplete if c.buf.len() >= sniff::MAX || c.reads >= MAX_SNIFF_READS => return Outcome::Close,
+            Sniff::Invalid => return Outcome::Abort,
+            Sniff::Incomplete if c.buf.len() >= sniff::MAX || c.reads >= MAX_SNIFF_READS => return Outcome::Abort,
             Sniff::Incomplete if !c.client_rd => return Outcome::Keep,
             Sniff::Incomplete => {}
         }
         // Read into the worker's buffer so the connection keeps only the bytes that actually arrived.
         let room = (sniff::MAX - c.buf.len()).min(scratch.len());
         match sys::read(c.client.raw(), &mut scratch[..room]) {
+            // The client closed first, so a plain close leaves no TIME_WAIT here.
             Ok(0) => return Outcome::Close,
             Ok(n) => {
                 c.buf.extend_from_slice(&scratch[..n]);
@@ -266,45 +328,60 @@ fn sniff(c: &mut Conn, ep: &Epoll, table: &mut mapping::Cached, scratch: &mut [u
             Err(_) => return Outcome::Abort,
         }
     };
-    let Some(target) = table.get().lookup(host.as_deref(), proto) else { return Outcome::Close };
-    let Ok(backend) = sys::connect_from(c.peer, target) else { return Outcome::Close };
+    let Some(target) = table.get().lookup(host.as_deref(), proto) else { return Outcome::Abort };
+    let Ok((backend, transparent)) = sys::connect_from(c.peer, target) else { return Outcome::Abort };
+    if !transparent {
+        c.not_transparent = Some(target);
+    }
     if ep.add(backend.raw(), sys::EV_RW, btok).is_err() {
-        return Outcome::Close;
+        return Outcome::Abort;
     }
     c.backend = Some(backend);
     c.phase = Phase::Connecting;
     Outcome::Keep
 }
 
-fn pipe_of(d: &mut Dir, pool: &mut Vec<(Fd, Fd)>) -> io::Result<(RawFd, RawFd)> {
+fn pipe_of(d: &mut Dir, pool: &mut PipePool) -> io::Result<(RawFd, RawFd)> {
     if d.pipe.is_none() {
-        d.pipe = Some(match pool.pop() {
-            Some(pipe) => pipe,
-            None => sys::pipe()?,
-        });
+        d.pipe = Some(pool.take()?);
     }
     let (r, w) = d.pipe.as_ref().expect("just set");
     Ok((r.raw(), w.raw()))
 }
 
-/// Moves as much as possible from `src` to `dst`. Readiness flags are edge-triggered state: cleared on EAGAIN,
-/// set again by the next epoll event. A copy read that returns less than asked also clears the source flag
-/// (the socket is drained, and edge-triggered epoll reports any newer data), saving the read that would only
-/// return EAGAIN; but not once the peer has hung up, since a pending EOF raises no further event.
+/// Moves as much as possible from `src` to `dst`, within `PUMP_ROUNDS`; returns whether work remains.
+/// Readiness flags are edge-triggered state: cleared on EAGAIN, set again by the next epoll event. A copy read
+/// that returns less than asked also clears the source flag (the socket is drained, and edge-triggered epoll
+/// reports any newer data), saving the read that would only return EAGAIN; but not once the peer has hung up,
+/// since a pending EOF raises no further event.
 fn pump(
     d: &mut Dir,
     src: RawFd,
     dst: RawFd,
     (src_rd, src_hup): (&mut bool, bool),
     dst_wr: &mut bool,
-    pool: &mut Vec<(Fd, Fd)>,
+    pool: &mut PipePool,
     scratch: &mut [u8],
-) -> io::Result<()> {
-    if d.done {
-        return Ok(());
-    }
-    loop {
+) -> io::Result<bool> {
+    for _ in 0..PUMP_ROUNDS {
+        if d.done {
+            return Ok(false);
+        }
         let mut progress = false;
+        // 1. Bytes already taken from the source go out first: parked bytes, then the pipe.
+        if !d.parked.is_empty() && *dst_wr {
+            match sys::send(dst, &d.parked) {
+                Ok(n) => {
+                    d.parked.drain(..n);
+                    progress = n > 0;
+                }
+                Err(e) if sys::would_block(&e) => *dst_wr = false,
+                Err(e) => return Err(e),
+            }
+            if d.parked.is_empty() {
+                d.parked = Vec::new();
+            }
+        }
         if d.pending > 0 && *dst_wr {
             let (pipe_r, _) = pipe_of(d, pool)?;
             match sys::splice(pipe_r, dst, d.pending) {
@@ -316,19 +393,17 @@ fn pump(
                 Err(e) => return Err(e),
             }
         }
-        if d.pending == 0 {
-            if pool.len() < PIPE_POOL_MAX
-                && let Some(pipe) = d.pipe.take()
-            {
-                pool.push(pipe);
-            }
+        let drained = d.parked.is_empty() && d.pending == 0;
+        if drained {
+            d.release(pool, true);
             if d.eof {
                 sys::shutdown_write(dst);
                 d.done = true;
-                return Ok(());
+                return Ok(false);
             }
         }
-        if !d.eof && *src_rd && !d.bulk && d.pending == 0 && *dst_wr {
+        // 2. Take more from the source.
+        if !d.eof && *src_rd && drained && !d.bulk && *dst_wr {
             match sys::read(src, &mut scratch[..COPY_CHUNK]) {
                 Ok(0) => {
                     d.eof = true;
@@ -346,20 +421,15 @@ fn pump(
                         Err(e) => return Err(e),
                     };
                     if sent < n {
-                        // Destination full: park the rest in a pipe (empty, so 64 KB of room for at most 16 KB).
+                        // Destination full: keep the rest until it drains.
                         *dst_wr = false;
-                        let (_, pipe_w) = pipe_of(d, pool)?;
-                        let parked = sys::write(pipe_w, &scratch[sent..n])?;
-                        if parked != n - sent {
-                            return Err(io::Error::from_raw_os_error(libc::EIO));
-                        }
-                        d.pending = parked;
+                        d.parked.extend_from_slice(&scratch[sent..n]);
                     }
                 }
                 Err(e) if sys::would_block(&e) => *src_rd = false,
                 Err(e) => return Err(e),
             }
-        } else if !d.eof && *src_rd && d.pending < PIPE_CAP && (d.bulk || d.pending > 0) {
+        } else if !d.eof && *src_rd && d.parked.is_empty() && d.pending < PIPE_CAP && (d.bulk || d.pending > 0) {
             let (_, pipe_w) = pipe_of(d, pool)?;
             match sys::splice(src, pipe_w, PIPE_CAP - d.pending) {
                 Ok(0) => {
@@ -378,7 +448,112 @@ fn pump(
             }
         }
         if !progress {
-            return Ok(());
+            return Ok(false);
+        }
+    }
+    Ok(!d.done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    fn nonblocking_pair() -> (UnixStream, UnixStream) {
+        let (a, b) = UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        b.set_nonblocking(true).unwrap();
+        (a, b)
+    }
+
+    fn pipe_is_empty(pipe: &(Fd, Fd)) -> bool {
+        let mut byte = [0u8; 1];
+        sys::read(pipe.0.raw(), &mut byte).is_err()
+    }
+
+    /// Relays `data` through `pump` into a destination that accepts only small amounts at a time, with pipes the
+    /// kernel shrank to one page. Every byte must arrive in order, and every pipe back in the pool must be empty.
+    fn relay_through_tiny_pipes(data: &[u8], chunk_read: usize) -> Vec<u8> {
+        let (src_in, src) = nonblocking_pair();
+        let (dst, dst_out) = nonblocking_pair();
+        let _ = sys::set_opt(dst.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, 4096 as libc::c_int);
+        let mut pool = PipePool::default();
+        for _ in 0..4 {
+            let pipe = sys::pipe().unwrap();
+            unsafe { libc::fcntl(pipe.1.raw(), libc::F_SETPIPE_SZ, 4096) };
+            pool.free.push(pipe);
+        }
+        let mut scratch = vec![0u8; 65536];
+        let mut d = Dir::default();
+        let (mut written, mut got) = (0, Vec::new());
+        let mut buf = vec![0u8; chunk_read];
+        let mut src_closed = false;
+        for _ in 0..1_000_000 {
+            if written < data.len() {
+                if let Ok(n) = (&src_in).write(&data[written..]) {
+                    written += n;
+                }
+            } else if !src_closed {
+                src_in.shutdown(std::net::Shutdown::Write).unwrap();
+                src_closed = true;
+            }
+            let (mut rd, mut wr) = (true, true);
+            pump(&mut d, src.as_raw_fd(), dst.as_raw_fd(), (&mut rd, src_closed), &mut wr, &mut pool, &mut scratch)
+                .unwrap();
+            if let Ok(n) = (&dst_out).read(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+            for pipe in &pool.free {
+                assert!(pipe_is_empty(pipe), "a pipe in the pool still holds bytes");
+            }
+            if d.done && got.len() == data.len() {
+                break;
+            }
+        }
+        assert!(d.done, "relay did not finish");
+        got
+    }
+
+    use std::io::{Read, Write};
+
+    #[test]
+    fn partial_sends_lose_nothing_and_pool_stays_clean() {
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        for chunk in [100, 3000, 65536] {
+            assert!(relay_through_tiny_pipes(&data, chunk) == data, "bytes lost or reordered (reader chunk {chunk})");
+        }
+    }
+
+    #[test]
+    fn failed_transfer_never_returns_its_pipe() {
+        let mut pool = PipePool::default();
+        let mut d = Dir::default();
+        let (_, w) = pipe_of(&mut d, &mut pool).unwrap();
+        sys::write(w, b"left over from a failed connection").unwrap();
+        d.pending = 0; // even if the count were wrong, a failure must not recycle the pipe
+        d.release(&mut pool, false);
+        assert!(pool.free.is_empty());
+        assert_eq!(pool.held, 0);
+    }
+
+    #[test]
+    fn pump_yields_after_its_budget() {
+        // /dev/zero never runs dry and /dev/null never fills: only the budget can end this pump.
+        let open = |path: &[u8], flags| unsafe { libc::open(path.as_ptr() as *const libc::c_char, flags) };
+        let zero = open(b"/dev/zero\0", libc::O_RDONLY | libc::O_NONBLOCK);
+        let null = open(b"/dev/null\0", libc::O_WRONLY | libc::O_NONBLOCK);
+        assert!(zero >= 0 && null >= 0);
+        let mut pool = PipePool::default();
+        let mut scratch = vec![0u8; 65536];
+        let mut d = Dir { bulk: true, ..Dir::default() };
+        let (mut rd, mut wr) = (true, true);
+        let more = pump(&mut d, zero, null, (&mut rd, false), &mut wr, &mut pool, &mut scratch).unwrap();
+        assert!(more, "pump should report remaining work after PUMP_ROUNDS");
+        d.release(&mut pool, true);
+        unsafe {
+            libc::close(zero);
+            libc::close(null);
         }
     }
 }

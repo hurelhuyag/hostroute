@@ -13,14 +13,18 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  NFPM_VERSION: v2.41.1
+  # Every build input is pinned: actions by commit, the packaging image by digest, tools and compiler by version.
+  RUST_VERSION: "1.99.0"
+  NFPM_IMAGE: goreleaser/nfpm:v2.41.1@sha256:ae35b40d48105782d4c29fc392ec5bb81439cc13a40bbd4eeea111e4842f3ca9
+  ZIG_VERSION: "0.17.1"
+  CARGO_ZIGBUILD_VERSION: "0.24.1"
 
 jobs:
   verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
       - name: Tag matches Cargo.toml version
@@ -43,13 +47,13 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             arch: aarch64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Toolchain
         run: |
-          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
-          rustup default stable
-          pip install ziglang
-          cargo install cargo-zigbuild --locked
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target ${{ matrix.target }}
+          rustup default "$RUST_VERSION"
+          pip install "ziglang==$ZIG_VERSION"
+          cargo install cargo-zigbuild --locked --version "$CARGO_ZIGBUILD_VERSION"
       - name: Build
         run: cargo zigbuild --locked --release --target ${{ matrix.target }}.2.28
       - name: Tarball
@@ -74,9 +78,9 @@ jobs:
           for format in deb rpm; do
             docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" -w /src \
               -e VERSION -e NFPM_ARCH -e MAINTAINER -e HOMEPAGE \
-              goreleaser/nfpm:${{ env.NFPM_VERSION }} package --config packaging/nfpm.yaml --packager $format --target dist/
+              "$NFPM_IMAGE" package --config packaging/nfpm.yaml --packager $format --target dist/
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.arch }}
           path: |
@@ -92,13 +96,13 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
       - name: Checksums
         run: cd dist && sha256sum *.tar.gz *.deb *.rpm > SHA256SUMS
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: |
             dist/*.tar.gz

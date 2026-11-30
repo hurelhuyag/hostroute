@@ -184,16 +184,18 @@ fn udp_tune(fd: RawFd, rcvbuf: c_int) {
 }
 
 /// Per-flow backend socket, sourced from the client's own ip:port when address families allow it.
-pub fn udp_flow_backend(client: SocketAddr, target: SocketAddr) -> io::Result<Fd> {
+/// The flag says whether it is (false: the backend will see the proxy's address).
+pub fn udp_flow_backend(client: SocketAddr, target: SocketAddr) -> io::Result<(Fd, bool)> {
     let fd = socket(&target, libc::SOCK_DGRAM)?;
-    if client.is_ipv4() == target.is_ipv4() {
+    let transparent = client.is_ipv4() == target.is_ipv4();
+    if transparent {
         set_opt(fd.raw(), libc::SOL_SOCKET, libc::SO_REUSEADDR, 1 as c_int)?;
         set_transparent(fd.raw(), target.is_ipv4())?;
         bind(fd.raw(), &client)?;
     }
     connect(fd.raw(), &target)?;
     udp_tune(fd.raw(), 1 << 20);
-    Ok(fd)
+    Ok((fd, transparent))
 }
 
 pub fn tune_tcp(fd: RawFd) {
@@ -205,18 +207,20 @@ pub fn tune_tcp(fd: RawFd) {
 }
 
 /// Opens a TCP connection to `target` whose source address is the client's IP (IP_TRANSPARENT),
-/// with the kernel picking the source port at connect time.
-pub fn connect_from(client: SocketAddr, target: SocketAddr) -> io::Result<Fd> {
+/// with the kernel picking the source port at connect time. The flag says whether the source is the client's IP
+/// (false when the address families differ: the backend will see the proxy's address).
+pub fn connect_from(client: SocketAddr, target: SocketAddr) -> io::Result<(Fd, bool)> {
     let fd = socket(&target, libc::SOCK_STREAM)?;
     let raw = fd.raw();
-    if client.is_ipv4() == target.is_ipv4() {
+    let transparent = client.is_ipv4() == target.is_ipv4();
+    if transparent {
         set_transparent(raw, target.is_ipv4())?;
         set_opt(raw, libc::SOL_IP, libc::IP_BIND_ADDRESS_NO_PORT, 1 as c_int)?;
         bind(raw, &SocketAddr::new(client.ip(), 0))?;
     }
     tune_tcp(raw);
     connect(raw, &target)?;
-    Ok(fd)
+    Ok((fd, transparent))
 }
 
 pub fn local_port(fd: RawFd) -> io::Result<u16> {
@@ -255,6 +259,7 @@ pub fn read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
     cvt_len(unsafe { libc::read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) })
 }
 
+#[cfg(test)]
 pub fn write(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
     cvt_len(unsafe { libc::write(fd, buf.as_ptr() as *const c_void, buf.len()) })
 }
@@ -487,13 +492,20 @@ pub fn poll_readable<const N: usize>(fds: [RawFd; N], timeout_ms: c_int) -> [boo
     p.map(|p| p.revents != 0)
 }
 
-pub fn raise_nofile_limit() {
+/// Raises the soft file descriptor limit to the hard one; returns the limit in effect.
+pub fn raise_nofile_limit() -> usize {
     unsafe {
         let mut lim: libc::rlimit = zeroed();
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 && lim.rlim_cur < lim.rlim_max {
-            lim.rlim_cur = lim.rlim_max;
-            libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
+            return 1024;
         }
+        if lim.rlim_cur < lim.rlim_max {
+            let raised = libc::rlimit { rlim_cur: lim.rlim_max, rlim_max: lim.rlim_max };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &raised) == 0 {
+                lim = raised;
+            }
+        }
+        lim.rlim_cur.min(usize::MAX as libc::rlim_t) as usize
     }
 }
 
