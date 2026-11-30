@@ -435,8 +435,8 @@ fn concurrent_quic_flows_never_mix() {
 }
 
 /// A new QUIC connection from an address an earlier, finished connection used (the client's OS or a NAT reused
-/// the port) is routed by its own SNI, not relayed to the earlier connection's backend, which may be another
-/// tenant's.
+/// the port), even right after it, is routed by its own SNI: not one of its packets reaches the earlier
+/// connection's backend, which may be another tenant's (`exchange` refuses any reply from another backend).
 #[test]
 fn reused_client_port_reaches_the_new_connections_backend() {
     let proxy = start(1, false, true);
@@ -444,8 +444,10 @@ fn reused_client_port_reaches_the_new_connections_backend() {
     let first = quic_case_from(UdpSocket::bind("[::1]:0").unwrap(), proxy.udp, &mut rng, 1, Some(0));
     let addr = first.local_addr().unwrap();
     drop(first);
-    thread::sleep(UDP_REUSE_QUIET + Duration::from_millis(200));
+    let start = Instant::now();
     quic_case_from(UdpSocket::bind(addr).unwrap(), proxy.udp, &mut rng, 2, Some(1));
+    // Served once the old flow had been quiet long enough, by resending its Initial meanwhile.
+    assert!(start.elapsed() < UDP_REUSE_QUIET + Duration::from_secs(3), "{:?}", start.elapsed());
 }
 
 /// A client that half-closes and then resets must not leave its connection (and the backend's) open for as long as

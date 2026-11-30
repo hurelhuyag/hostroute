@@ -42,9 +42,15 @@ echo "$out" | grep -q "unsupported config: same TLS certificate (sha256 [0-9A-F:
     || { fail "check reports a certificate shared across backends (exit $rc)"; echo "$out"; }
 echo "$out" | grep -q "cannot check halfclose.example.test at 10.10.0.7:7443" \
     && pass "check names a backend it could not read" || fail "check names a backend it could not read"
-printf 'www.example.test,api2.example.test 10.10.0.5\n' > /tmp/sni/one-backend
-check "a certificate on one backend only passes" "checked 2 names on 1 backends: no certificate covers names of more than one backend" \
-    sh -c "$BIN check -f /tmp/sni/one-backend 2>&1 | tail -1 | sed 's/^hostroute: //'"
+# plain.other.test: a name the test certificate does not cover, on a port with no TLS server (refused).
+printf 'www.example.test,api2.example.test 10.10.0.5\nplain.other.test 10.10.0.5 80 9443\n' > /tmp/sni/one-backend
+"$BIN" check -f /tmp/sni/one-backend > /tmp/sni/check.out 2>&1
+check "a certificate on one backend only passes; a backend without TLS is no failure" \
+    "0 checked 3 names on 2 backends (1 without TLS): no certificate covers names of more than one backend" \
+    echo $? "$(tail -1 /tmp/sni/check.out | sed 's/^hostroute: //')"
+printf 'halfclose.example.test 10.10.0.7 7080 7443\n' > /tmp/sni/unreadable
+"$BIN" check -f /tmp/sni/unreadable > /dev/null 2>&1
+check "a backend that cannot be read makes the check incomplete (status 2)" "2" echo $?
 
 # Half-close: each direction ends on its own, and a FIN never overtakes data still in flight.
 check "half-close: client FIN with its first bytes, reply after EOF" "ok" in_client $HC A 1000
@@ -111,6 +117,20 @@ check "broken file keeps previous mapping" "peer=198.51.100.2 backend=10.10.0.6:
 grep -q "reload failed" /tmp/sni/proxy.log && pass "broken file is reported" || fail "broken file is reported"
 sed -i '$d' "$MAP"
 $BIN ls -f "$MAP"
+
+# Emergency withdrawal: an emptied file refuses every name at once; a deleted one keeps the current routes.
+cp "$MAP" /tmp/sni/mappings.saved
+truncate -s 0 "$MAP"
+sleep 0.5
+in_client $CURL https://www.example.test/ > /dev/null && fail "emptied file withdraws every route" \
+    || pass "emptied file withdraws every route"
+cp /tmp/sni/mappings.saved "$MAP"
+sleep 0.5
+check "routes come back with the file" "peer=198.51.100.2 backend=10.10.0.6:8443" in_client $CURL https://www.example.test/
+rm "$MAP"
+sleep 0.5
+check "deleted file keeps the current routes" "peer=198.51.100.2 backend=10.10.0.6:8443" in_client $CURL https://www.example.test/
+cp /tmp/sni/mappings.saved "$MAP"
 
 # Graceful stop: open connections finish, new ones are refused, process exits.
 in_client $CURL --limit-rate 4M -o /tmp/sni/slow https://www.example.test/big?n=12000000 &

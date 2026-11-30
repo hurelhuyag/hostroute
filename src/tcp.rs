@@ -55,19 +55,23 @@ enum Outcome {
 }
 
 /// Free pipes of one worker, and how many its connections currently hold.
-#[derive(Default)]
 pub struct PipePool {
     free: Vec<(Fd, Fd)>,
     held: usize,
-    /// Tests only: behave as if no new pipe can be created (descriptor or pipe limits reached).
-    #[cfg(test)]
-    exhausted: bool,
+    /// Pipes (free and held) the worker's descriptor share leaves room for, set before each connection runs. Beyond
+    /// it no pipe is created and the direction keeps copying, so pipes never push a worker past its share.
+    pub allowed: usize,
+}
+
+impl Default for PipePool {
+    fn default() -> PipePool {
+        PipePool { free: Vec::new(), held: 0, allowed: usize::MAX }
+    }
 }
 
 impl PipePool {
     fn take(&mut self) -> io::Result<(Fd, Fd)> {
-        #[cfg(test)]
-        if self.exhausted && self.free.is_empty() {
+        if self.free.is_empty() && self.held >= self.allowed {
             return Err(io::Error::from_raw_os_error(libc::EMFILE));
         }
         let pipe = match self.free.pop() {
@@ -199,7 +203,7 @@ impl Worker {
             self.active += 1;
             self.tcp_conns += 1;
             self.handshaking += 1;
-            self.handshake_timers.push_back((self.now + self.limits.handshake_timeout, cidx, cgen));
+            self.handshake_timers.push_back((self.now, cidx, cgen));
             let slab = &self.slab;
             Worker::compact(
                 &mut self.handshake_timers,
@@ -236,6 +240,8 @@ impl Worker {
     }
 
     pub(crate) fn tcp_event(&mut self, idx: usize, generation: u32, side: u64, mask: u32) {
+        // Two descriptors per pipe, within what the worker's share leaves after everything else it holds.
+        self.pipes.allowed = self.fd_budget.saturating_sub(self.fds_in_use() - self.pipes.fds()) / 2;
         let Some(Entry::Tcp(c)) = self.slab.get_mut(idx, generation) else { return };
         let readable = mask & (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLHUP | libc::EPOLLERR) as u32 != 0;
         let writable = mask & (libc::EPOLLOUT | libc::EPOLLHUP | libc::EPOLLERR) as u32 != 0;
@@ -539,12 +545,12 @@ mod tests {
         relay(data, chunk_read, false)
     }
 
-    /// `no_pipes`: the pool is empty and no pipe can be created, as at the descriptor limit.
+    /// `no_pipes`: the pool is empty and the worker's descriptor share leaves room for no pipe.
     fn relay(data: &[u8], chunk_read: usize, no_pipes: bool) -> Vec<u8> {
         let (src_in, src) = nonblocking_pair();
         let (dst, dst_out) = nonblocking_pair();
         let _ = sys::set_opt(dst.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, 4096 as libc::c_int);
-        let mut pool = PipePool { exhausted: no_pipes, ..PipePool::default() };
+        let mut pool = PipePool { allowed: if no_pipes { 0 } else { usize::MAX }, ..PipePool::default() };
         for _ in 0..if no_pipes { 0 } else { 4 } {
             let pipe = sys::pipe().unwrap();
             unsafe { libc::fcntl(pipe.1.raw(), libc::F_SETPIPE_SZ, 4096) };

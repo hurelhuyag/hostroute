@@ -39,19 +39,21 @@ use worker::{SHUTDOWN, Worker};
 const USAGE: &str = "\
 usage:
   hostroute run    [-c CONFIG]
-  hostroute add    [-f FILE] DOMAIN[,DOMAIN...] IP [HTTP_PORT TLS_PORT]
-  hostroute remove [-f FILE] DOMAIN[,DOMAIN...] [IP [HTTP_PORT TLS_PORT]]
-  hostroute ls     [-f FILE]
-  hostroute check  [-f FILE]
+  hostroute add    [-c CONFIG | -f FILE] DOMAIN[,DOMAIN...] IP [HTTP_PORT TLS_PORT]
+  hostroute remove [-c CONFIG | -f FILE] DOMAIN[,DOMAIN...] [IP [HTTP_PORT TLS_PORT]]
+  hostroute ls     [-c CONFIG | -f FILE]
+  hostroute check  [-c CONFIG | -f FILE]
 
-FILE (default /etc/hostroute/mappings) holds one backend per line:
+FILE is the mapping file the proxy uses: the `mappings` setting of CONFIG (default /etc/hostroute/hostroute.conf),
+or /etc/hostroute/mappings without one. It holds one backend per line:
   example.com,www.example.com   10.0.50.2
   api.example.com               10.0.50.3 8080 8443
 Ports are the backend's plain HTTP and TLS ports, 80 and 443 when omitted; QUIC uses the TLS port.
 A domain may be `*.example.com` (any subdomain) or `*` (everything else, and clients that send no name).
 `add` and `remove` edit FILE atomically; the running proxy picks the change up by itself.
 `check` connects to every backend's TLS port as a browser would and reports certificates that cover names mapped
-to other backends (browsers would send those names' requests there); it exits with status 1 if it finds any.
+to other backends (browsers would send those names' requests there). Exit status: 0 none found, 1 some found,
+2 the check is incomplete (some names could not be checked, or it could not run).
 
 `run` takes its settings from CONFIG (default /etc/hostroute/hostroute.conf; all settings are optional, and
 without the file it runs on defaults): the mappings path, the listeners (plain HTTP on tcp [::]:80, TLS on
@@ -82,16 +84,31 @@ fn main() {
             "`run` reads the mappings path from its config file (`mappings = FILE`); -f is for add, remove, ls",
         );
     }
-    if command != "run" && config.is_some() {
-        usage_error("-c is for `run`");
+    if mappings.is_some() && config.is_some() {
+        usage_error("give -c CONFIG or -f FILE, not both");
     }
-    let file = mappings.unwrap_or_else(|| PathBuf::from(config::DEFAULT_MAPPINGS));
+    // The mapping file the proxy uses, unless named: edits and checks must never go to another one.
+    let file = || match &mappings {
+        Some(file) => Ok(file.clone()),
+        None => mappings_path(config.as_deref()),
+    };
     let result = match command.as_str() {
         "run" if rest.is_empty() => run(config),
-        "add" if rest.len() >= 2 => cli::add(&file, rest),
-        "remove" if !rest.is_empty() => cli::remove(&file, rest),
-        "ls" if rest.is_empty() => cli::list(&file),
-        "check" if rest.is_empty() => certcheck::run(&file),
+        "add" if rest.len() >= 2 => file().and_then(|f| cli::add(&f, rest)),
+        "remove" if !rest.is_empty() => file().and_then(|f| cli::remove(&f, rest)),
+        "ls" if rest.is_empty() => file().and_then(|f| cli::list(&f)),
+        "check" if rest.is_empty() => {
+            let (summary, status) = match file() {
+                Ok(f) => certcheck::run(&f),
+                Err(e) => (e, certcheck::INCOMPLETE),
+            };
+            if status == certcheck::CLEAN {
+                println!("{summary}");
+            } else {
+                eprintln!("hostroute: {summary}");
+            }
+            exit(status)
+        }
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             return;
@@ -106,6 +123,17 @@ fn main() {
             eprintln!("hostroute: {e}");
             exit(1)
         }
+    }
+}
+
+/// The mapping file named by the settings file (`-c`, or the default one when it exists), else the default.
+fn mappings_path(config_path: Option<&Path>) -> Result<PathBuf, String> {
+    let path = config_path.map_or_else(|| PathBuf::from(config::DEFAULT_PATH), Path::to_path_buf);
+    match read_config(&path) {
+        Ok(Some((_, config))) => Ok(config.mappings),
+        Ok(None) if config_path.is_some() => Err(format!("{}: no such file", path.display())),
+        Ok(None) => Ok(PathBuf::from(config::DEFAULT_MAPPINGS)),
+        Err(e) => Err(format!("{e} (fix it, or name the mapping file with -f FILE)")),
     }
 }
 

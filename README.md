@@ -31,7 +31,8 @@ I kept asking why nothing simply did this one thing, so I wrote it.
 
 ## Mapping file
 
-`/etc/hostroute/mappings` (override with `-f FILE`), one backend per line:
+`/etc/hostroute/mappings` (the `mappings` setting of the [config file](#running); the CLI edits whichever file
+that names, or the one given with `-f FILE`), one backend per line:
 
 ```
 # DOMAIN[,DOMAIN...]                  IP           [HTTP_PORT TLS_PORT]
@@ -60,7 +61,10 @@ hostroute ls
 
 You can also edit the file by hand. The running proxy reloads it on every change (inotify) or on `SIGHUP`.
 A file that fails to parse is rejected with a log line and the previous mappings stay in effect. So is a deleted
-file: the proxy logs it and keeps routing with the current mappings until the file is back.
+file: the proxy logs it and keeps routing with the current mappings until the file is back. **To withdraw routes
+in an emergency,** remove their lines (`hostroute remove DOMAIN`), or empty the file to withdraw them all
+(`truncate -s 0 /etc/hostroute/mappings`): new connections for those names are refused at once, while
+connections already open run on.
 Open connections are never affected by a reload.
 
 ## Installing
@@ -107,8 +111,8 @@ is optional, and without the file it runs on the defaults. The package ships a c
 - **Listeners:** each TCP port accepts only its own protocol. TLS sent to an `http` port, or plain HTTP to a `tls`
   port, is refused like malformed input. Setting any listener replaces all three defaults, so list every one you
   want.
-- **Applying changes:** the limits apply as soon as the file is saved (or on `systemctl reload hostroute`), to new
-  connections. The mappings path and the listeners apply on restart. A file that fails to parse, or an unknown
+- **Applying changes:** the limits apply as soon as the file is saved (or on `systemctl reload hostroute`); a
+  changed `handshake-timeout` also applies to connections still handshaking. The mappings path and the listeners apply on restart. A file that fails to parse, or an unknown
   setting, is rejected with a log line, and the current settings stay. Every start and reload logs the limits in
   effect and the most memory they allow.
 - **Stopping:** `SIGTERM` stops accepting and exits once open connections finish.
@@ -273,11 +277,16 @@ hostroute: cannot check new.example.com at 10.0.50.7:443: no certificate present
 hostroute: checked 12 names on 5 backends (1 could not be checked): 2 unsupported configs
 ```
 
-It exits with status 1 when it finds a problem. It only reports, never blocks: a backend that is down or renewing
-its certificate must not cut off a working tenant. The packaged `hostroute-check.timer` runs it a minute after the
-service starts and then hourly, as an unprivileged sandboxed job; read it with `journalctl -u hostroute-check`, and
-a finding leaves `hostroute-check.service` failed for monitoring. It needs the `openssl` command, and costs one TLS
-handshake per mapped name (about 2 s for 200 names). The proxy itself never runs it.
+It only reports, never blocks: a backend that is down or renewing its certificate must not cut off a working tenant.
+A backend that refuses TLS connections is noted as having no TLS server, not a failure: browsers cannot reuse a
+connection there either, so HTTP-only tenants check clean. Exit status: 0 nothing found, 1 an unsupported config,
+2 an incomplete check (some names could not be checked, or the check could not run). It checks the mapping file
+the proxy uses (the `mappings` setting of the config file).
+
+The packaged `hostroute-check.timer` runs it a minute after the service starts and then hourly, as an unprivileged
+sandboxed job; read it with `journalctl -u hostroute-check`. Status 1 or 2 leaves `hostroute-check.service`
+failed, which monitoring sees. It needs the `openssl` command, and costs one TLS handshake per mapped name (about
+2 s for 200 names). The proxy itself never runs it.
 
 ## Limits
 

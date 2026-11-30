@@ -37,15 +37,29 @@ pub struct Cert {
     pub names: Vec<String>,
 }
 
-/// One mapped name (exact, or `*.suffix`), the backend it goes to, and what that backend presented for it.
+/// One mapped name (exact, or `*.suffix`), the backend it goes to, and what that backend presented for it:
+/// `Ok(None)` when it refuses TLS connections (an HTTP-only backend: browsers cannot reuse anything there either).
 pub struct Probe {
     pub name: String,
     pub backend: SocketAddr,
-    pub cert: Result<Cert, String>,
+    pub cert: Result<Option<Cert>, String>,
 }
 
-/// Checks every mapping in `path`; logs one line per problem. `Err` (exit status 1) when any is found.
-pub fn run(path: &Path) -> Result<String, String> {
+/// Exit statuses of `hostroute check`.
+pub const CLEAN: i32 = 0;
+pub const UNSUPPORTED: i32 = 1;
+/// Some names could not be checked (and none is unsupported), or the check could not run at all.
+pub const INCOMPLETE: i32 = 2;
+
+/// Checks every mapping in `path`; logs one line per problem. Returns the summary and the exit status.
+pub fn run(path: &Path) -> (String, i32) {
+    match check(path) {
+        Ok(result) => result,
+        Err(e) => (e, INCOMPLETE),
+    }
+}
+
+fn check(path: &Path) -> Result<(String, i32), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let table = Table::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     Command::new("openssl")
@@ -56,8 +70,12 @@ pub fn run(path: &Path) -> Result<String, String> {
         .map_err(|e| format!("cannot run `openssl` ({e}); it is needed to read the backends' certificates"))?;
     let probes = probe_all(&table.names(Proto::Tls));
     for p in &probes {
-        if let Err(e) = &p.cert {
-            crate::log!("cannot check {} at {}: {e}", p.name, p.backend);
+        match &p.cert {
+            Err(e) => crate::log!("cannot check {} at {}: {e}", p.name, p.backend),
+            Ok(None) => {
+                crate::log!("{} at {} has no TLS server (connection refused): nothing to check", p.name, p.backend)
+            }
+            Ok(Some(_)) => {}
         }
     }
     let findings = analyze(&table, &probes);
@@ -66,14 +84,23 @@ pub fn run(path: &Path) -> Result<String, String> {
     }
     let backends: BTreeSet<SocketAddr> = probes.iter().map(|p| p.backend).collect();
     let failed = probes.iter().filter(|p| p.cert.is_err()).count();
+    let plain = probes.iter().filter(|p| matches!(p.cert, Ok(None))).count();
     let mut summary = format!("checked {} names on {} backends", probes.len(), backends.len());
+    let mut notes = Vec::new();
+    if plain > 0 {
+        notes.push(format!("{plain} without TLS"));
+    }
     if failed > 0 {
-        summary += &format!(" ({failed} could not be checked)");
+        notes.push(format!("{failed} could not be checked"));
     }
-    match findings.len() {
-        0 => Ok(summary + ": no certificate covers names of more than one backend"),
-        n => Err(format!("{summary}: {n} unsupported config{}", if n == 1 { "" } else { "s" })),
+    if !notes.is_empty() {
+        summary += &format!(" ({})", notes.join(", "));
     }
+    Ok(match (findings.len(), failed) {
+        (0, 0) => (summary + ": no certificate covers names of more than one backend", CLEAN),
+        (0, _) => (summary + ": no unsupported config among the rest, but the check is incomplete", INCOMPLETE),
+        (n, _) => (format!("{summary}: {n} unsupported config{}", if n == 1 { "" } else { "s" }), UNSUPPORTED),
+    })
 }
 
 fn probe_all(targets: &[(String, SocketAddr)]) -> Vec<Probe> {
@@ -95,11 +122,16 @@ fn probe_all(targets: &[(String, SocketAddr)]) -> Vec<Probe> {
     probes
 }
 
-fn fetch(backend: SocketAddr, sni: &str) -> Result<Cert, String> {
+fn fetch(backend: SocketAddr, sni: &str) -> Result<Option<Cert>, String> {
+    match std::net::TcpStream::connect_timeout(&backend, TIMEOUT) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return Ok(None),
+        Err(e) => return Err(format!("cannot connect: {e}")),
+    }
     let shown = openssl(&["s_client", "-connect", &backend.to_string(), "-servername", sni], None)?;
     let pem = pem_block(&shown).ok_or("no certificate presented (no TLS server there, or the handshake failed)")?;
     let text = openssl(&["x509", "-noout", "-fingerprint", "-sha256", "-ext", "subjectAltName"], Some(pem.as_bytes()))?;
-    parse_x509(&text).ok_or_else(|| "unreadable certificate".to_string())
+    parse_x509(&text).map(Some).ok_or_else(|| "unreadable certificate".to_string())
 }
 
 /// Runs `openssl ARGS` with `input` on stdin (closed at once otherwise, so `s_client` ends after the handshake),
@@ -177,7 +209,7 @@ pub fn analyze(table: &Table, probes: &[Probe]) -> Vec<String> {
     // Each certificate, and the backends presenting it with the names they presented it for.
     let mut certs: BTreeMap<&str, (&Cert, BTreeMap<SocketAddr, BTreeSet<&str>>)> = BTreeMap::new();
     for p in probes {
-        if let Ok(cert) = &p.cert {
+        if let Ok(Some(cert)) = &p.cert {
             let entry = certs.entry(cert.fingerprint.as_str()).or_insert((cert, BTreeMap::new()));
             entry.1.entry(p.backend).or_default().insert(p.name.as_str());
         }
@@ -268,7 +300,7 @@ mod tests {
     }
 
     fn probe(name: &str, backend: &str, cert: &Cert) -> Probe {
-        Probe { name: name.into(), backend: backend.parse().unwrap(), cert: Ok(cert.clone()) }
+        Probe { name: name.into(), backend: backend.parse().unwrap(), cert: Ok(Some(cert.clone())) }
     }
 
     #[test]

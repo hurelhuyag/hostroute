@@ -20,9 +20,7 @@ use std::time::Instant;
 use crate::mapping::Proto;
 use crate::quic::{self, Quic};
 use crate::sys::{self, Fd};
-use crate::worker::{
-    Entry, UDP_DRAIN_IDLE_TIMEOUT, UDP_PENDING_TIMEOUT, UDP_REUSE_QUIET, UDP_UNCONFIRMED_TIMEOUT, Worker, token,
-};
+use crate::worker::{Entry, UDP_DRAIN_IDLE_TIMEOUT, UDP_REUSE_QUIET, Worker, token};
 
 /// Datagrams held per flow while waiting for the rest of the ClientHello (real clients need one to three).
 pub const MAX_QUEUED: usize = 8;
@@ -123,7 +121,9 @@ impl Worker {
                     let Some(dst) = d.dst else { continue };
                     let key = (sys::unmap(d.src), sys::unmap(SocketAddr::new(dst, port)));
                     let seg = d.seg.max(1);
-                    self.drop_superseded(key, &buf[..seg.min(d.len)]);
+                    if self.superseded(key, &buf[..seg.min(d.len)]) {
+                        continue;
+                    }
                     // A GRO batch holds datagrams of one flow: an established flow takes it whole, including when one
                     // of the batch's own datagrams just established it (the rest would otherwise be dropped).
                     let mut rest = &buf[..d.len];
@@ -145,22 +145,35 @@ impl Worker {
 
     /// Flows are keyed by the client's address, so a new connection from an address an old flow still holds (the
     /// old connection ended, but its flow lingers until idle) would be relayed to the old connection's backend: to
-    /// another tenant. A client Initial addressed to a connection ID the flow does not know starts a new connection;
-    /// the old flow then makes way, if it is still pending or has been quiet for `UDP_REUSE_QUIET`.
-    fn drop_superseded(&mut self, key: Key, d: &[u8]) {
-        let Some(&(idx, generation)) = self.flows.get(&key) else { return };
-        let Some(Entry::Udp(f)) = self.slab.get(idx, generation) else { return };
-        if !quic::is_initial(d) {
-            return;
+    /// another tenant. A client long-header packet addressed to a connection ID the flow does not know belongs to a
+    /// new connection. Its Initial replaces a pending flow, or an established one quiet for `UDP_REUSE_QUIET`. Any
+    /// other such packet is dropped (true): never relayed to the old backend. The client resends its Initial, and
+    /// gets its own flow once the old one has gone quiet.
+    fn superseded(&mut self, key: Key, d: &[u8]) -> bool {
+        let Some(&(idx, generation)) = self.flows.get(&key) else { return false };
+        let Some(Entry::Udp(f)) = self.slab.get(idx, generation) else { return false };
+        // Long headers only (short ones carry no length, and only follow a completed handshake), never version
+        // negotiation (a server's packet).
+        if d.first().is_none_or(|b| b & 0x80 == 0) || d.get(1..5).is_none_or(|v| v == [0, 0, 0, 0]) {
+            return false;
         }
-        let Some(dcid) = initial_dcid(d) else { return };
-        let new_connection = !f.cids.iter().any(|c| c == dcid);
-        let replaceable = match f.state {
-            State::Pending { .. } => true,
-            State::Up { .. } => self.now.duration_since(f.last) >= UDP_REUSE_QUIET,
-        };
-        if new_connection && replaceable {
-            self.remove_flow(idx);
+        let Some(dcid) = initial_dcid(d) else { return false };
+        if f.cids.iter().any(|c| c == dcid) {
+            return false;
+        }
+        match f.state {
+            // Still sniffing: its own packets all carry its original ID, so an Initial with another starts afresh.
+            State::Pending { .. } => {
+                if quic::is_initial(d) {
+                    self.remove_flow(idx);
+                }
+                false
+            }
+            State::Up { .. } if quic::is_initial(d) && self.now.duration_since(f.last) >= UDP_REUSE_QUIET => {
+                self.remove_flow(idx);
+                false
+            }
+            State::Up { .. } => true,
         }
     }
 
@@ -236,7 +249,7 @@ impl Worker {
         self.pending_flows += 1;
         // Most flows resolve on their first datagram; only those still waiting for more need a timer.
         if result == Quic::Need {
-            self.pending_timers.push_back((self.now + UDP_PENDING_TIMEOUT, idx, generation));
+            self.pending_timers.push_back((self.now, idx, generation));
             let slab = &self.slab;
             Worker::compact(
                 &mut self.pending_timers,
@@ -280,7 +293,7 @@ impl Worker {
         f.state = State::Up { backend, check: Check::AwaitReply };
         self.pending_flows -= 1;
         self.unconfirmed_flows += 1;
-        self.unconfirmed_timers.push_back((self.now + UDP_UNCONFIRMED_TIMEOUT, idx, generation));
+        self.unconfirmed_timers.push_back((self.now, idx, generation));
         let slab = &self.slab;
         Worker::compact(
             &mut self.unconfirmed_timers,
@@ -300,6 +313,12 @@ impl Worker {
     fn confirm(&mut self, idx: usize, generation: u32) {
         self.unconfirmed_flows -= 1;
         self.idle_timers.push(Reverse((self.now + self.limits.udp_idle_timeout, idx, generation)));
+        // A flow removed before its idle check (replaced by a new connection from its address) leaves the check
+        // queued until due; drop such dead entries once they outnumber the live flows.
+        let slab = &self.slab;
+        Worker::compact_idle(&mut self.idle_timers, self.flows.len(), |i, g| {
+            matches!(slab.get(i, g), Some(Entry::Udp(_)))
+        });
     }
 
     /// Backend -> client.

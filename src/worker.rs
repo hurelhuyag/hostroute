@@ -31,8 +31,9 @@ pub const UDP_PENDING_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time a new QUIC flow gets to prove its client receives the backend's packets (see udp.rs).
 pub const UDP_UNCONFIRMED_TIMEOUT: Duration = Duration::from_secs(10);
 /// A client Initial for a connection unknown to its flow replaces an established flow that has been this quiet: the
-/// client's address was handed to a new connection (port reuse by the client's OS or a NAT). Live connections are
-/// never this quiet in the client's direction mid-handshake, and a spoofed Initial cannot cut one that is active.
+/// client's address was handed to a new connection (port reuse by the client's OS or a NAT). Until then such packets
+/// are dropped, never relayed to the old flow's backend (the client resends its Initial), so a spoofed Initial cannot
+/// cut a live connection either.
 pub const UDP_REUSE_QUIET: Duration = Duration::from_secs(2);
 /// While draining, a flow this quiet is taken to be finished: QUIC's close is encrypted, so silence is all we see.
 pub const UDP_DRAIN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -82,7 +83,9 @@ pub enum Entry {
     Wake(Fd),
 }
 
-/// Fixed-duration timeouts: pushed in deadline order, so a FIFO is already sorted.
+/// Timeouts of one duration per queue. Entries hold their start, not their deadline, and are pushed in start order;
+/// the queue's current duration applies to all of them, so the queue stays in deadline order even when a settings
+/// reload changes the duration (it then applies at once, also to entries already queued).
 pub type Timers = VecDeque<(Instant, usize, u32)>;
 /// Idle checks get re-armed with varying deadlines, so they need real ordering.
 pub type IdleTimers = BinaryHeap<Reverse<(Instant, usize, u32)>>;
@@ -279,27 +282,23 @@ impl Worker {
         }
     }
 
+    /// The same for idle checks: each live flow has one (two while draining).
+    pub fn compact_idle(timers: &mut IdleTimers, cap: usize, mut live: impl FnMut(usize, u32) -> bool) {
+        if timers.len() > 2 * cap + 64 {
+            timers.retain(|&Reverse((_, idx, generation))| live(idx, generation));
+            timers.shrink_to(2 * timers.len() + 64);
+        }
+    }
+
     fn expire(&mut self) {
         let now = self.now;
-        while let Some(&(at, idx, generation)) = self.handshake_timers.front() {
-            if at > now {
-                break;
-            }
-            self.handshake_timers.pop_front();
+        while let Some((idx, generation)) = take_due(&mut self.handshake_timers, now, self.limits.handshake_timeout) {
             self.tcp_timeout(idx, generation);
         }
-        while let Some(&(at, idx, generation)) = self.pending_timers.front() {
-            if at > now {
-                break;
-            }
-            self.pending_timers.pop_front();
+        while let Some((idx, generation)) = take_due(&mut self.pending_timers, now, UDP_PENDING_TIMEOUT) {
             self.udp_pending_timeout(idx, generation);
         }
-        while let Some(&(at, idx, generation)) = self.unconfirmed_timers.front() {
-            if at > now {
-                break;
-            }
-            self.unconfirmed_timers.pop_front();
+        while let Some((idx, generation)) = take_due(&mut self.unconfirmed_timers, now, UDP_UNCONFIRMED_TIMEOUT) {
             self.udp_unconfirmed_timeout(idx, generation);
         }
         while let Some(&Reverse((at, idx, generation))) = self.idle_timers.peek() {
@@ -323,5 +322,45 @@ impl Worker {
             self.last_warning = Some(self.now);
             crate::log!("{msg}");
         }
+    }
+}
+
+/// The front entry of `timers` if it started at least `timeout` ago.
+fn take_due(timers: &mut Timers, now: Instant, timeout: Duration) -> Option<(usize, u32)> {
+    let &(start, idx, generation) = timers.front()?;
+    if start + timeout > now {
+        return None;
+    }
+    timers.pop_front();
+    Some((idx, generation))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shorter_timeout_applies_to_every_queued_entry() {
+        let t0 = Instant::now();
+        let mut timers: Timers = (0..3).map(|i| (t0 + Duration::from_secs(i), i as usize, 0)).collect();
+        let now = t0 + Duration::from_secs(5);
+        // 60 s: nothing is due yet.
+        assert_eq!(take_due(&mut timers, now, Duration::from_secs(60)), None);
+        // Reloaded to 4 s: the first two are due (started 5 and 4 s ago), in order; the third (3 s) is not.
+        let short = Duration::from_secs(4);
+        assert_eq!(take_due(&mut timers, now, short), Some((0, 0)));
+        assert_eq!(take_due(&mut timers, now, short), Some((1, 0)));
+        assert_eq!(take_due(&mut timers, now, short), None);
+    }
+
+    #[test]
+    fn dead_idle_checks_are_dropped() {
+        let t0 = Instant::now();
+        let mut timers: IdleTimers = (0..5000).map(|i| Reverse((t0, i, 0))).collect();
+        // Only every tenth flow is still alive.
+        Worker::compact_idle(&mut timers, 500, |idx, _| idx % 10 == 0);
+        assert_eq!(timers.len(), 500);
+        Worker::compact_idle(&mut timers, 500, |_, _| false);
+        assert_eq!(timers.len(), 500, "within twice the live count: left alone");
     }
 }
