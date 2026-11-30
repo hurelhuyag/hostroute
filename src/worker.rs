@@ -5,7 +5,8 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::mapping::{self, Proto};
@@ -16,21 +17,55 @@ use crate::udp::Flow;
 
 pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
-/// Time a TCP client gets to send its ClientHello / request headers and for the backend to accept.
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Limits published by a settings reload; workers pick them up on their next loop pass (within a second).
+static LIMITS: RwLock<Option<Limits>> = RwLock::new(None);
+static LIMITS_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub fn install_limits(limits: Limits) {
+    *LIMITS.write().unwrap() = Some(limits);
+    LIMITS_GENERATION.fetch_add(1, Ordering::Release);
+}
+
 /// Time a QUIC client gets to deliver its whole ClientHello.
 pub const UDP_PENDING_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time a new QUIC flow gets to prove its client receives the backend's packets (see udp.rs).
 pub const UDP_UNCONFIRMED_TIMEOUT: Duration = Duration::from_secs(10);
-/// UDP flows are dropped after this much silence; longer than any common QUIC idle timeout.
-/// (Shortened in leak-check test builds so the torture tests can watch flows of finished QUIC connections go.)
-pub const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(if cfg!(feature = "leak-check") { 15 } else { 300 });
 /// A client Initial for a connection unknown to its flow replaces an established flow that has been this quiet: the
 /// client's address was handed to a new connection (port reuse by the client's OS or a NAT). Live connections are
 /// never this quiet in the client's direction mid-handshake, and a spoofed Initial cannot cut one that is active.
 pub const UDP_REUSE_QUIET: Duration = Duration::from_secs(2);
 /// While draining, a flow this quiet is taken to be finished: QUIC's close is encrypted, so silence is all we see.
 pub const UDP_DRAIN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Limits an operator can set in the settings file (see config.rs), per worker.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// TCP connections per worker that may be handshaking at once (still sending their first bytes, or waiting for
+    /// the backend). Each holds up to `sniff::MAX` of buffer; at the limit the oldest is reset (see tcp.rs).
+    pub handshakes: usize,
+    /// Time a TCP client gets to send its ClientHello / request headers and for the backend to accept.
+    pub handshake_timeout: Duration,
+    /// UDP flows are dropped after this much silence; the default is longer than any common QUIC idle timeout.
+    pub udp_idle_timeout: Duration,
+}
+
+impl Limits {
+    pub const DEFAULT_HANDSHAKES_PER_WORKER: usize = 4096;
+    pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+    /// (Shortened in leak-check test builds so the torture tests can watch flows of finished QUIC connections go.)
+    pub const DEFAULT_UDP_IDLE_TIMEOUT: Duration =
+        Duration::from_secs(if cfg!(feature = "leak-check") { 15 } else { 300 });
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            handshakes: Limits::DEFAULT_HANDSHAKES_PER_WORKER,
+            handshake_timeout: Limits::DEFAULT_HANDSHAKE_TIMEOUT,
+            udp_idle_timeout: Limits::DEFAULT_UDP_IDLE_TIMEOUT,
+        }
+    }
+}
 
 pub struct Listener {
     pub fd: Fd,
@@ -68,9 +103,13 @@ pub struct Worker {
     /// Open connections and flows; a draining worker exits when this reaches zero.
     pub active: usize,
     pub tcp_conns: usize,
+    /// TCP connections still before relaying (sniffing, connecting, replaying): the ones holding a sniff buffer.
+    pub handshaking: usize,
     /// File descriptors this worker may use; new connections and flows are refused beyond it, so the process
     /// never runs out halfway through one (a pipe or backend socket that cannot be opened).
     pub fd_budget: usize,
+    pub limits: Limits,
+    limits_generation: u64,
     /// Tokens whose handlers stopped at their work budget with work left; run again before blocking.
     pub resume: Vec<u64>,
     pub pending_flows: usize,
@@ -86,7 +125,7 @@ pub fn token(idx: usize, generation: u32, side: u64) -> u64 {
 }
 
 impl Worker {
-    pub fn new(tcp: Vec<(Fd, Proto)>, udp: Vec<Fd>, wake: Fd, fd_budget: usize) -> io::Result<Worker> {
+    pub fn new(tcp: Vec<(Fd, Proto)>, udp: Vec<Fd>, wake: Fd, fd_budget: usize, limits: Limits) -> io::Result<Worker> {
         let mut w = Worker {
             ep: Epoll::new()?,
             slab: Slab::new(),
@@ -102,7 +141,10 @@ impl Worker {
             listeners: Vec::new(),
             active: 0,
             tcp_conns: 0,
+            handshaking: 0,
             fd_budget,
+            limits,
+            limits_generation: LIMITS_GENERATION.load(Ordering::Acquire),
             resume: Vec::new(),
             pending_flows: 0,
             unconfirmed_flows: 0,
@@ -146,6 +188,13 @@ impl Worker {
             };
             let n = self.ep.wait(&mut events, timeout);
             self.now = Instant::now();
+            let generation = LIMITS_GENERATION.load(Ordering::Acquire);
+            if generation != self.limits_generation {
+                self.limits_generation = generation;
+                if let Some(limits) = *LIMITS.read().unwrap() {
+                    self.limits = limits;
+                }
+            }
             // Work left over from the previous pass first, then the new events; each handler is bounded.
             // A handler can be queued twice in one pass (its own leftover work plus a new event). Run each once, or a
             // busy connection would keep re-queueing extra copies and claim a growing share of the loop.

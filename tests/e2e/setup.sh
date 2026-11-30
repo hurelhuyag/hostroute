@@ -7,6 +7,7 @@
 set -u
 BIN=${BIN:-/work/target/release/hostroute}
 MAP=/tmp/sni/mappings
+CONF=/tmp/sni/hostroute.conf
 FAILED=0
 
 pass() { echo "PASS  $1"; }
@@ -64,10 +65,11 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj 
     -keyout /tmp/sni/key.pem -out /tmp/sni/cert.pem 2>/dev/null
 ip netns exec backend python3 /work/tests/e2e/backend.py /tmp/sni/cert.pem /tmp/sni/key.pem > /tmp/sni/backend.log 2>&1 &
 printf '%s\n' "$MAPPINGS" > "$MAP"
+echo "mappings = $MAP" > "$CONF"
 # Run the proxy the way the systemd unit does: unprivileged, with only CAP_NET_ADMIN and CAP_NET_BIND_SERVICE.
 CAPS=-all,+net_admin,+net_bind_service
 setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=$CAPS --ambient-caps=$CAPS --bounding-set=$CAPS \
-    $BIN run -f "$MAP" > /tmp/sni/proxy.log 2>&1 &
+    $BIN run -c "$CONF" > /tmp/sni/proxy.log 2>&1 &
 PROXY=$!
 for _ in $(seq 300); do grep -q ready /tmp/sni/backend.log && grep -q listening /tmp/sni/proxy.log && break; sleep 0.1; done
 grep -q ready /tmp/sni/backend.log || { echo "backends did not start"; cat /tmp/sni/backend.log; exit 1; }

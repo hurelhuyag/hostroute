@@ -257,6 +257,30 @@ fn fuzz_mapping_lines() {
     }
 }
 
+#[test]
+fn fuzz_config_lines() {
+    let mut rng = Rng(0xc0_f19);
+    let bases = [
+        "mappings = /etc/hostroute/mappings",
+        "tls = [::]:443  # c",
+        "http=0.0.0.0:80",
+        "max-handshakes = 32768",
+        "handshake-timeout = 10",
+        "udp-idle-timeout = 300",
+    ];
+    for i in 0..iterations(20_000) {
+        let mut text = bases[i % bases.len()].as_bytes().to_vec();
+        text.push(b'\n');
+        text.extend(bases[rng.below(bases.len())].as_bytes());
+        mutate(&mut rng, &mut text);
+        if let Ok(c) = crate::config::Config::parse(&String::from_utf8_lossy(&text), std::path::Path::new("/etc")) {
+            let l = c.limits(1 + rng.below(256));
+            assert!(l.handshakes >= 1 && !l.handshake_timeout.is_zero() && !l.udp_idle_timeout.is_zero());
+            assert!(!c.http.is_empty() || !c.tls.is_empty() || !c.udp.is_empty(), "no listener at all");
+        }
+    }
+}
+
 fn timed(f: impl FnOnce()) -> Duration {
     let start = Instant::now();
     f();

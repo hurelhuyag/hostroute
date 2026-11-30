@@ -216,7 +216,7 @@ wait $PROXY 2> /dev/null
 (
     ulimit -n 600
     exec setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=$CAPS --ambient-caps=$CAPS \
-        --bounding-set=$CAPS $BIN run -f "$MAP" > /tmp/sni/proxy-small.log 2>&1
+        --bounding-set=$CAPS $BIN run -c "$CONF" > /tmp/sni/proxy-small.log 2>&1
 ) &
 PROXY=$!
 for _ in $(seq 50); do grep -q listening /tmp/sni/proxy-small.log && break; sleep 0.1; done

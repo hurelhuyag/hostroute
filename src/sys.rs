@@ -455,17 +455,23 @@ pub fn read_signal(fd: RawFd) -> Option<c_int> {
     (n as usize == size).then_some(info.ssi_signo as c_int)
 }
 
-pub fn inotify_watch(dir: &Path) -> io::Result<Fd> {
+/// Watches the directories `dirs` (the files' own directories: files are replaced by rename, which a watch on the
+/// file itself would not follow).
+pub fn inotify_watch(dirs: &[&Path]) -> io::Result<Fd> {
     let fd = Fd(cvt(unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) })?);
-    let mut path = dir.as_os_str().as_bytes().to_vec();
-    path.push(0);
-    let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE;
-    cvt(unsafe { libc::inotify_add_watch(fd.raw(), path.as_ptr() as *const libc::c_char, mask) })?;
+    // Deletion and renaming away are watched too, only so they get logged: the current settings stay in effect
+    // until the file is back (a missing file is an admin's mistake, not a request to drop every route).
+    let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM;
+    for dir in dirs {
+        let mut path = dir.as_os_str().as_bytes().to_vec();
+        path.push(0);
+        cvt(unsafe { libc::inotify_add_watch(fd.raw(), path.as_ptr() as *const libc::c_char, mask) })?;
+    }
     Ok(fd)
 }
 
-/// Drains pending inotify events; true if any of them concern `name`.
-pub fn inotify_touched(fd: RawFd, name: &OsStr) -> bool {
+/// Drains pending inotify events; true if any of them concern one of `names`.
+pub fn inotify_touched(fd: RawFd, names: &[&OsStr]) -> bool {
     const HEADER: usize = size_of::<libc::inotify_event>();
     let mut buf = [0u8; 4096];
     let mut hit = false;
@@ -478,7 +484,7 @@ pub fn inotify_touched(fd: RawFd, name: &OsStr) -> bool {
             let ev = unsafe { (buf.as_ptr().add(off) as *const libc::inotify_event).read_unaligned() };
             let raw = &buf[off + HEADER..(off + HEADER + ev.len as usize).min(n)];
             let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-            hit |= &raw[..end] == name.as_bytes();
+            hit |= names.iter().any(|name| &raw[..end] == name.as_bytes());
             off += HEADER + ev.len as usize;
         }
     }

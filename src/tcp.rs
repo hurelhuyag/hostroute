@@ -14,7 +14,7 @@ use std::os::fd::RawFd;
 use crate::mapping::{self, Proto};
 use crate::sniff::{self, Sniff};
 use crate::sys::{self, Epoll, Fd};
-use crate::worker::{Entry, HANDSHAKE_TIMEOUT, Worker, token};
+use crate::worker::{Entry, Worker, token};
 
 /// Default pipe capacity (16 pages). Pipes can be smaller (the kernel shrinks new pipes once a user exceeds
 /// `fs.pipe-user-pages-soft`); splice then simply moves less per call.
@@ -35,8 +35,6 @@ pub const CONN_FDS: usize = 6;
 /// Reads allowed before the first bytes must be routable. Real clients deliver a ClientHello or request head in
 /// a few segments; a client trickling bytes would otherwise make every read re-parse the whole buffer.
 pub const MAX_SNIFF_READS: u8 = 64;
-/// Handshake timer entries kept per worker before dead ones (connections already relaying or closed) are dropped.
-const HANDSHAKE_COMPACT: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -162,6 +160,7 @@ impl Worker {
                     }
                 },
             };
+            self.evict_handshakes();
             if self.fds_in_use() + CONN_FDS > self.fd_budget {
                 let budget = self.fd_budget;
                 self.warn(format_args!("at the file descriptor limit ({budget} per worker): refusing new connections"));
@@ -199,19 +198,41 @@ impl Worker {
             }
             self.active += 1;
             self.tcp_conns += 1;
-            self.handshake_timers.push_back((self.now + HANDSHAKE_TIMEOUT, cidx, cgen));
+            self.handshaking += 1;
+            self.handshake_timers.push_back((self.now + self.limits.handshake_timeout, cidx, cgen));
             let slab = &self.slab;
-            // Live entries can outnumber HANDSHAKE_COMPACT (a slowloris crowd); the threshold must stay above them,
-            // or every accept would rescan the whole queue.
             Worker::compact(
                 &mut self.handshake_timers,
-                HANDSHAKE_COMPACT.max(self.tcp_conns),
+                self.limits.handshakes,
                 |i, g| matches!(slab.get(i, g), Some(Entry::Tcp(c)) if c.phase != Phase::Relay),
             );
             self.tcp_event(cidx, cgen, 0, 0);
         }
         // Budget spent with connections possibly still queued: come back on the next loop pass.
         self.resume.push(token(idx, generation, 0));
+    }
+
+    /// Makes room for one more handshaking connection (`Limits::handshakes`) by resetting the oldest ones. Each
+    /// holds up to `sniff::MAX` of buffer, so the limit bounds that memory. A real client finishes its handshake in
+    /// milliseconds, so under a slowloris flood the oldest are the attacker's, and real clients keep getting through
+    /// instead of being refused at the door. Handshake timers are queued in accept order, so the front of the queue
+    /// is the oldest (entries of connections already relaying or closed are skipped).
+    fn evict_handshakes(&mut self) {
+        let mut evicted = 0;
+        while self.handshaking >= self.limits.handshakes {
+            let Some((_, idx, generation)) = self.handshake_timers.pop_front() else { break };
+            if matches!(self.slab.get(idx, generation), Some(Entry::Tcp(c)) if c.phase != Phase::Relay) {
+                self.close_tcp(idx, Outcome::Abort);
+                evicted += 1;
+            }
+        }
+        if evicted > 0 {
+            let limit = self.limits.handshakes;
+            self.warn(format_args!(
+                "{limit} connections still handshaking in one worker (slow or stalled clients): resetting the oldest; \
+                 see max-handshakes in the settings file"
+            ));
+        }
     }
 
     pub(crate) fn tcp_event(&mut self, idx: usize, generation: u32, side: u64, mask: u32) {
@@ -232,7 +253,11 @@ impl Worker {
             c.backend_gone |= gone;
         }
         let tok = token(idx, generation, 1);
+        let was_handshaking = c.phase != Phase::Relay;
         let (outcome, more) = drive(c, &self.ep, &mut self.table, &mut self.pipes, &mut self.buf, tok);
+        if was_handshaking && c.phase == Phase::Relay {
+            self.handshaking -= 1;
+        }
         let fallback = c.not_transparent.take().map(|target| (c.peer, target));
         if let Some((peer, target)) = fallback {
             self.warn(format_args!(
@@ -259,6 +284,9 @@ impl Worker {
         let Some(Entry::Tcp(mut c)) = self.slab.remove(idx) else { return };
         self.active -= 1;
         self.tcp_conns -= 1;
+        if c.phase != Phase::Relay {
+            self.handshaking -= 1;
+        }
         if how == Outcome::Abort {
             sys::linger0(c.client.raw());
             if let Some(b) = &c.backend {
@@ -346,6 +374,9 @@ fn sniff(c: &mut Conn, ep: &Epoll, table: &mut mapping::Cached, scratch: &mut [u
             // The client closed first, so a plain close leaves no TIME_WAIT here.
             Ok(0) => return Outcome::Close,
             Ok(n) => {
+                // Grow by doubling, but never past sniff::MAX, so the handshake limit bounds memory exactly.
+                let want = (c.buf.len() + n).max((2 * c.buf.capacity()).min(sniff::MAX));
+                c.buf.reserve_exact(want - c.buf.len());
                 c.buf.extend_from_slice(&scratch[..n]);
                 c.reads += 1;
             }

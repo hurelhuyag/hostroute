@@ -143,8 +143,13 @@ impl Initial {
     }
 
     fn decrypt(&mut self, packet: &[u8], version: u32, dcid: &[u8], pn_offset: usize) -> Option<()> {
-        if !self.keys.as_ref().is_some_and(|k| k.version == version && k.dcid == dcid) {
-            self.keys = Some(keys(version, dcid));
+        // Every Initial of a client's first flight carries the same version and connection ID. A packet with others
+        // belongs to another connection (or is forged): mixing its CRYPTO data into this ClientHello could yield a
+        // name the backend never sees, so the flow is refused instead.
+        match &self.keys {
+            Some(k) if k.version == version && k.dcid == dcid => {}
+            Some(_) => return None,
+            None => self.keys = Some(keys(version, dcid)),
         }
         let keys = self.keys.as_ref()?;
         let sample = packet.get(pn_offset + 4..pn_offset + 20)?;
@@ -176,9 +181,13 @@ impl Initial {
             if offset > hello.len() {
                 break;
             }
-            if offset + data.len() > hello.len() {
-                hello.extend_from_slice(&data[hello.len() - offset..]);
+            // Retransmissions repeat the same bytes. Overlapping data that differs is refused, not resolved one way
+            // or the other: the backend might resolve it the other way and see another name than the proxy routed by.
+            let overlap = (hello.len() - offset).min(data.len());
+            if hello[offset..offset + overlap] != data[..overlap] {
+                return Quic::Invalid;
             }
+            hello.extend_from_slice(&data[overlap..]);
         }
         if hello.len() < 4 {
             return Quic::Need;
@@ -361,6 +370,43 @@ pub mod tests {
         }
         assert_eq!(result, Quic::Invalid);
         assert!(sniff.fragments.len() <= MAX_FRAGMENTS);
+    }
+
+    #[test]
+    fn conflicting_overlaps_are_refused() {
+        let hello = client_hello_msg(Some("a.example.com"), 300);
+        let dcid = b"\x01\x02\x03\x04\x05\x06\x07\x08";
+        // A retransmission of the same bytes is fine.
+        let mut sniff = Initial::default();
+        assert_eq!(sniff.feed(&initial_datagram(V1, dcid, 0, 0, &hello[..200])), Quic::Need);
+        assert_eq!(
+            sniff.feed(&initial_datagram(V1, dcid, 1, 100, &hello[100..])),
+            Quic::Found(Some("a.example.com".into()))
+        );
+        // The same range again with other bytes (a second name) is not.
+        let other = client_hello_msg(Some("b.example.com"), 300);
+        let mut sniff = Initial::default();
+        assert_eq!(sniff.feed(&initial_datagram(V1, dcid, 0, 0, &hello[..200])), Quic::Need);
+        assert_eq!(sniff.feed(&initial_datagram(V1, dcid, 1, 0, &other)), Quic::Invalid);
+    }
+
+    #[test]
+    fn another_connections_packets_are_refused() {
+        let hello = client_hello_msg(Some("a.example.com"), 1700);
+        let mut sniff = Initial::default();
+        assert_eq!(
+            sniff.feed(&initial_datagram(V1, b"\x01\x02\x03\x04\x05\x06\x07\x08", 0, 0, &hello[..1000])),
+            Quic::Need
+        );
+        let elsewhere = initial_datagram(V1, b"\x09\x09\x09\x09\x09\x09\x09\x09", 1, 1000, &hello[1000..]);
+        assert_eq!(sniff.feed(&elsewhere), Quic::Invalid, "other connection ID");
+        let mut sniff = Initial::default();
+        assert_eq!(sniff.feed(&initial_datagram(V1, b"\x01\x02\x03\x04", 0, 0, &hello[..1000])), Quic::Need);
+        assert_eq!(
+            sniff.feed(&initial_datagram(V2, b"\x01\x02\x03\x04", 1, 1000, &hello[1000..])),
+            Quic::Invalid,
+            "other version"
+        );
     }
 
     #[test]

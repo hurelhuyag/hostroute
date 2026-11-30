@@ -89,10 +89,11 @@ backend www
 EOF
 
 echo "www.example.test 10.10.0.5" > $B/mappings
+printf 'mappings = %s\ntls = 0.0.0.0:443\n' $B/mappings > $B/hostroute.conf
 
 start_proxy() {
     case $1 in
-        hostroute) taskset -c $PROXY_CPUS $BIN run -f $B/mappings --tls 0.0.0.0:443 > $B/sni.log 2>&1 & ;;
+        hostroute) taskset -c $PROXY_CPUS $BIN run -c $B/hostroute.conf > $B/sni.log 2>&1 & ;;
         nginx) taskset -c $PROXY_CPUS nginx -c $B/nginx.conf ;;
         haproxy) taskset -c $PROXY_CPUS haproxy -f $B/haproxy.cfg -db > $B/haproxy.log 2>&1 & ;;
         direct) ;;

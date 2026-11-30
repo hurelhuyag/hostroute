@@ -21,8 +21,7 @@ use crate::mapping::Proto;
 use crate::quic::{self, Quic};
 use crate::sys::{self, Fd};
 use crate::worker::{
-    Entry, UDP_DRAIN_IDLE_TIMEOUT, UDP_IDLE_TIMEOUT, UDP_PENDING_TIMEOUT, UDP_REUSE_QUIET, UDP_UNCONFIRMED_TIMEOUT,
-    Worker, token,
+    Entry, UDP_DRAIN_IDLE_TIMEOUT, UDP_PENDING_TIMEOUT, UDP_REUSE_QUIET, UDP_UNCONFIRMED_TIMEOUT, Worker, token,
 };
 
 /// Datagrams held per flow while waiting for the rest of the ClientHello (real clients need one to three).
@@ -300,7 +299,7 @@ impl Worker {
     /// The client proved it receives the backend's packets: the flow now lives until it goes idle.
     fn confirm(&mut self, idx: usize, generation: u32) {
         self.unconfirmed_flows -= 1;
-        self.idle_timers.push(Reverse((self.now + UDP_IDLE_TIMEOUT, idx, generation)));
+        self.idle_timers.push(Reverse((self.now + self.limits.udp_idle_timeout, idx, generation)));
     }
 
     /// Backend -> client.
@@ -379,7 +378,8 @@ impl Worker {
 
     pub(crate) fn udp_idle_timeout(&mut self, idx: usize, generation: u32) {
         if let Some(Entry::Udp(f)) = self.slab.get_mut(idx, generation) {
-            let due = f.last + if self.draining { UDP_DRAIN_IDLE_TIMEOUT } else { UDP_IDLE_TIMEOUT };
+            let idle = if self.draining { UDP_DRAIN_IDLE_TIMEOUT } else { self.limits.udp_idle_timeout };
+            let due = f.last + idle;
             if due <= self.now {
                 self.remove_flow(idx);
             } else {

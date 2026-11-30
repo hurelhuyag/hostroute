@@ -46,6 +46,11 @@ contents:
     type: config|noreplace
     file_info:
       mode: 0644
+  - src: packaging/hostroute.conf
+    dst: /etc/hostroute/hostroute.conf
+    type: config|noreplace
+    file_info:
+      mode: 0644
   - src: README.md
     dst: /usr/share/doc/hostroute/README.md
   - src: LICENSE

@@ -8,3 +8,12 @@ updates:
     directory: /
     schedule:
       interval: weekly
+  # The e2e test bed: base image digest and hash-pinned Python packages.
+  - package-ecosystem: docker
+    directory: /tests/e2e
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /tests/e2e
+    schedule:
+      interval: weekly

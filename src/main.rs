@@ -4,6 +4,7 @@ macro_rules! log {
 pub(crate) use log;
 
 mod cli;
+mod config;
 #[cfg(feature = "leak-check")]
 mod leak_check;
 #[cfg(feature = "leak-check")]
@@ -22,6 +23,7 @@ mod tcp;
 mod udp;
 mod worker;
 
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -29,14 +31,13 @@ use std::process::exit;
 use std::sync::atomic::Ordering;
 use std::thread::{self, JoinHandle};
 
+use config::Config;
 use mapping::Proto;
 use worker::{SHUTDOWN, Worker};
 
-const DEFAULT_MAPPINGS: &str = "/etc/hostroute/mappings";
-
 const USAGE: &str = "\
 usage:
-  hostroute run    [-f FILE] [--http ADDR:PORT]... [--tls ADDR:PORT]... [--udp ADDR:PORT]...
+  hostroute run    [-c CONFIG]
   hostroute add    [-f FILE] DOMAIN[,DOMAIN...] IP [HTTP_PORT TLS_PORT]
   hostroute remove [-f FILE] DOMAIN[,DOMAIN...] [IP [HTTP_PORT TLS_PORT]]
   hostroute ls     [-f FILE]
@@ -46,12 +47,13 @@ FILE (default /etc/hostroute/mappings) holds one backend per line:
   api.example.com               10.0.50.3 8080 8443
 Ports are the backend's plain HTTP and TLS ports, 80 and 443 when omitted; QUIC uses the TLS port.
 A domain may be `*.example.com` (any subdomain) or `*` (everything else, and clients that send no name).
+`add` and `remove` edit FILE atomically; the running proxy picks the change up by itself.
 
-`run` listens for plain HTTP on tcp [::]:80, TLS on tcp [::]:443 and QUIC on udp [::]:443 unless
---http/--tls/--udp are given; a TCP port accepts only its own protocol. It reloads FILE whenever it changes (or on
-SIGHUP); open connections are never touched by a reload. SIGTERM stops accepting
-and exits once open connections finish. `add` and `remove` edit FILE atomically; the running proxy picks the
-change up by itself.";
+`run` takes its settings from CONFIG (default /etc/hostroute/hostroute.conf; all settings are optional, and
+without the file it runs on defaults): the mappings path, the listeners (plain HTTP on tcp [::]:80, TLS on
+tcp [::]:443, QUIC on udp [::]:443 by default; a TCP port accepts only its own protocol) and the limits. It
+reloads the mappings and the limits whenever their file changes (or on SIGHUP); open connections are never
+touched by a reload. SIGTERM stops accepting and exits once open connections finish.";
 
 fn usage_error(msg: &str) -> ! {
     eprintln!("hostroute: {msg}\n\n{USAGE}");
@@ -60,17 +62,28 @@ fn usage_error(msg: &str) -> ! {
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let mut file = PathBuf::from(DEFAULT_MAPPINGS);
-    if let Some(i) = args.iter().position(|a| a == "-f") {
+    let mut take = |flag: &str| {
+        let i = args.iter().position(|a| a == flag)?;
         if i + 1 >= args.len() {
-            usage_error("-f needs a file");
+            usage_error(&format!("{flag} needs a file"));
         }
-        file = PathBuf::from(args.remove(i + 1));
+        let value = args.remove(i + 1);
         args.remove(i);
-    }
+        Some(PathBuf::from(value))
+    };
+    let (mappings, config) = (take("-f"), take("-c"));
     let Some((command, rest)) = args.split_first() else { usage_error("missing command") };
+    if command == "run" && mappings.is_some() {
+        usage_error(
+            "`run` reads the mappings path from its config file (`mappings = FILE`); -f is for add, remove, ls",
+        );
+    }
+    if command != "run" && config.is_some() {
+        usage_error("-c is for `run`");
+    }
+    let file = mappings.unwrap_or_else(|| PathBuf::from(config::DEFAULT_MAPPINGS));
     let result = match command.as_str() {
-        "run" => run(&file, rest),
+        "run" if rest.is_empty() => run(config),
         "add" if rest.len() >= 2 => cli::add(&file, rest),
         "remove" if !rest.is_empty() => cli::remove(&file, rest),
         "ls" if rest.is_empty() => cli::list(&file),
@@ -78,6 +91,7 @@ fn main() {
             println!("{USAGE}");
             return;
         }
+        "run" => usage_error("`run` takes only -c CONFIG; listeners and limits are set in the config file"),
         "add" | "remove" | "ls" => usage_error(&format!("wrong arguments for `{command}`")),
         _ => usage_error(&format!("unknown command `{command}`")),
     };
@@ -90,39 +104,38 @@ fn main() {
     }
 }
 
-fn run(file: &Path, args: &[String]) -> Result<String, String> {
-    let (mut http, mut tls, mut udp) = (Vec::new(), Vec::new(), Vec::new());
-    let mut it = args.iter();
-    while let Some(flag) = it.next() {
-        let list = match flag.as_str() {
-            "--http" => &mut http,
-            "--tls" => &mut tls,
-            "--udp" => &mut udp,
-            "--tcp" => usage_error("--tcp was replaced by --http and --tls: each TCP port accepts one protocol"),
-            _ => usage_error(&format!("unknown option `{flag}`")),
-        };
-        let Some(value) = it.next() else { usage_error(&format!("{flag} needs ADDR:PORT")) };
-        list.push(value.parse::<SocketAddr>().map_err(|_| format!("invalid address `{value}`"))?);
-    }
-    if http.is_empty() && tls.is_empty() && udp.is_empty() {
-        let any: SocketAddr = "[::]:0".parse().unwrap();
-        http = vec![SocketAddr::new(any.ip(), 80)];
-        tls = vec![SocketAddr::new(any.ip(), 443)];
-        udp = vec![SocketAddr::new(any.ip(), 443)];
-    }
-    // SO_REUSEPORT would let an HTTP and a TLS listener share a port, each getting a random share of connections.
-    for h in &http {
-        if let Some(t) = tls
-            .iter()
-            .find(|t| t.port() == h.port() && (t.ip() == h.ip() || t.ip().is_unspecified() || h.ip().is_unspecified()))
-        {
-            return Err(format!("--http {h} and --tls {t} overlap: a TCP port accepts one protocol"));
+/// Reads and parses the settings file. `Ok(None)`: the file does not exist.
+fn read_config(path: &Path) -> Result<Option<(String, Config)>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let config = Config::parse(&text, dir).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Some((text, config)))
+}
+
+/// `config_path`: given with -c, which must then exist; otherwise the default, which may be absent (defaults).
+fn run(config_path: Option<PathBuf>) -> Result<String, String> {
+    let explicit = config_path.is_some();
+    let config_path = config_path.unwrap_or_else(|| PathBuf::from(config::DEFAULT_PATH));
+    let (config_text, config) = match read_config(&config_path)? {
+        Some(loaded) => {
+            log!("settings from {}", config_path.display());
+            loaded
         }
-    }
+        None if explicit => return Err(format!("{}: no such file", config_path.display())),
+        None => {
+            log!("no {}: running on default settings", config_path.display());
+            (String::new(), Config::parse("", Path::new("")).expect("defaults parse"))
+        }
+    };
     let tcp: Vec<(SocketAddr, Proto)> =
-        http.iter().map(|a| (*a, Proto::Http)).chain(tls.iter().map(|a| (*a, Proto::Tls))).collect();
+        config.http.iter().map(|a| (*a, Proto::Http)).chain(config.tls.iter().map(|a| (*a, Proto::Tls))).collect();
 
     let nofile = sys::raise_nofile_limit();
+    let file = &config.mappings;
     let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let table = mapping::Table::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?;
     log!("loaded {} mappings from {}", table.len(), file.display());
@@ -139,6 +152,7 @@ fn run(file: &Path, args: &[String]) -> Result<String, String> {
     // share a worker refuses new connections instead of failing inside one.
     let reserve = (nofile / 4).min(1024);
     let fd_budget = (nofile - reserve) / cpus.len();
+    let limits = config.limits(cpus.len());
     let mut workers = Vec::new();
     let mut wakes = Vec::new();
     for (i, &cpu) in cpus.iter().enumerate() {
@@ -147,10 +161,11 @@ fn run(file: &Path, args: &[String]) -> Result<String, String> {
             socket.map_err(|e| format!("cannot listen on {} {addr}: {e}", if udp { "udp" } else { "tcp" }))
         };
         let tcp_fds = tcp.iter().map(|(a, p)| listen(a, false).map(|fd| (fd, *p))).collect::<Result<Vec<_>, _>>()?;
-        let udp_fds = udp.iter().map(|a| listen(a, true)).collect::<Result<Vec<_>, _>>()?;
+        let udp_fds = config.udp.iter().map(|a| listen(a, true)).collect::<Result<Vec<_>, _>>()?;
         let wake = sys::eventfd().map_err(|e| format!("eventfd: {e}"))?;
         wakes.push(wake.raw());
-        let worker = Worker::new(tcp_fds, udp_fds, wake, fd_budget).map_err(|e| format!("worker setup: {e}"))?;
+        let worker =
+            Worker::new(tcp_fds, udp_fds, wake, fd_budget, limits).map_err(|e| format!("worker setup: {e}"))?;
         let handle = thread::Builder::new()
             .name(format!("worker-{i}"))
             .spawn(move || {
@@ -160,84 +175,137 @@ fn run(file: &Path, args: &[String]) -> Result<String, String> {
             .map_err(|e| format!("spawn: {e}"))?;
         workers.push(handle);
     }
-    let addrs: Vec<String> = http
+    let addrs: Vec<String> = config
+        .http
         .iter()
         .map(|a| format!("http {a}"))
-        .chain(tls.iter().map(|a| format!("tls {a}")))
-        .chain(udp.iter().map(|a| format!("udp {a}")))
+        .chain(config.tls.iter().map(|a| format!("tls {a}")))
+        .chain(config.udp.iter().map(|a| format!("udp {a}")))
         .collect();
     log!("listening on {} with {} workers, {fd_budget} file descriptors each", addrs.join(", "), workers.len());
+    log!("limits: {}", config::describe(&limits, workers.len()));
 
-    control(file, text, signals.raw(), &wakes, workers);
+    let mut state =
+        Control { config_path, config_text, config, mappings_text: text, workers: workers.len(), wakes: &wakes };
+    state.run(signals.raw(), workers);
     Ok(String::new())
 }
 
-/// Main thread after startup: reloads the mapping on change or SIGHUP, drains on SIGTERM/SIGINT/SIGQUIT.
-fn control(file: &Path, mut loaded: String, signals: RawFd, wakes: &[RawFd], workers: Vec<JoinHandle<()>>) {
-    let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let name = file.file_name().unwrap_or_default();
-    let watch =
-        sys::inotify_watch(dir).inspect_err(|e| log!("cannot watch {}: {e}; reload with SIGHUP", dir.display())).ok();
-    let watch_fd = watch.as_ref().map_or(-1, |w| w.raw());
-    let mut dirty = false;
-    let mut stopping = false;
-    loop {
-        // Changes usually arrive as a burst of events; reload once things have been quiet for 100 ms.
-        let timeout = if dirty {
-            100
-        } else if stopping {
-            200
-        } else {
-            -1
-        };
-        let [signal_ready, watch_ready] = sys::poll_readable([signals, watch_fd], timeout);
-        if signal_ready {
-            while let Some(signal) = sys::read_signal(signals) {
-                if signal == libc::SIGUSR1 {
-                    #[cfg(feature = "leak-check")]
-                    log!("heap live blocks: {} bytes: {}", leak_check::live_blocks(), leak_check::live_bytes());
-                } else if signal == libc::SIGHUP {
-                    reload(file, &mut loaded, true);
-                } else if stopping {
-                    log!("second stop signal, exiting with connections still open");
-                    exit(0);
-                } else {
-                    stopping = true;
-                    SHUTDOWN.store(true, Ordering::Release);
-                    for &w in wakes {
-                        sys::eventfd_signal(w);
-                    }
-                    log!("stopped accepting; waiting for open connections to finish");
-                }
-            }
-        }
-        if watch_ready {
-            dirty |= sys::inotify_touched(watch_fd, name);
-        } else if dirty && !signal_ready {
-            dirty = false;
-            reload(file, &mut loaded, false);
-        }
-        if stopping && workers.iter().all(|w| w.is_finished()) {
-            log!("all connections closed, exiting");
-            return;
-        }
-    }
+/// Main thread after startup: reloads the mappings and the settings on change or SIGHUP, drains on
+/// SIGTERM/SIGINT/SIGQUIT.
+struct Control<'a> {
+    config_path: PathBuf,
+    /// The settings file as last applied ("" when running on defaults without one).
+    config_text: String,
+    /// The settings the proxy started with (listeners and the mappings path keep these until a restart).
+    config: Config,
+    mappings_text: String,
+    workers: usize,
+    wakes: &'a [RawFd],
 }
 
-fn reload(file: &Path, loaded: &mut String, forced: bool) {
-    let text = match std::fs::read_to_string(file) {
-        Ok(text) => text,
-        Err(e) => return log!("reload failed, keeping current mappings: {}: {e}", file.display()),
-    };
-    if text == *loaded && !forced {
-        return;
-    }
-    match mapping::Table::parse(&text) {
-        Ok(table) => {
-            log!("reloaded {} mappings", table.len());
-            mapping::install(table);
-            *loaded = text;
+impl Control<'_> {
+    fn run(&mut self, signals: RawFd, workers: Vec<JoinHandle<()>>) {
+        let files = [self.config.mappings.clone(), self.config_path.clone()];
+        let dir = |f: &PathBuf| f.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_owned();
+        let mut dirs = vec![dir(&files[0]), dir(&files[1])];
+        dirs.dedup();
+        let names: Vec<&std::ffi::OsStr> = files.iter().map(|f| f.file_name().unwrap_or_default()).collect();
+        let dir_refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+        let watch = sys::inotify_watch(&dir_refs)
+            .inspect_err(|e| log!("cannot watch {}: {e}; reload with SIGHUP", dirs[0].display()))
+            .ok();
+        let watch_fd = watch.as_ref().map_or(-1, |w| w.raw());
+        let mut dirty = false;
+        let mut stopping = false;
+        loop {
+            // Changes usually arrive as a burst of events; reload once things have been quiet for 100 ms.
+            let timeout = if dirty {
+                100
+            } else if stopping {
+                200
+            } else {
+                -1
+            };
+            let [signal_ready, watch_ready] = sys::poll_readable([signals, watch_fd], timeout);
+            if signal_ready {
+                while let Some(signal) = sys::read_signal(signals) {
+                    if signal == libc::SIGUSR1 {
+                        #[cfg(feature = "leak-check")]
+                        log!("heap live blocks: {} bytes: {}", leak_check::live_blocks(), leak_check::live_bytes());
+                    } else if signal == libc::SIGHUP {
+                        self.reload(true);
+                    } else if stopping {
+                        log!("second stop signal, exiting with connections still open");
+                        exit(0);
+                    } else {
+                        stopping = true;
+                        SHUTDOWN.store(true, Ordering::Release);
+                        for &w in self.wakes {
+                            sys::eventfd_signal(w);
+                        }
+                        log!("stopped accepting; waiting for open connections to finish");
+                    }
+                }
+            }
+            if watch_ready {
+                dirty |= sys::inotify_touched(watch_fd, &names);
+            } else if dirty && !signal_ready {
+                dirty = false;
+                self.reload(false);
+            }
+            if stopping && workers.iter().all(|w| w.is_finished()) {
+                log!("all connections closed, exiting");
+                return;
+            }
         }
-        Err(e) => log!("reload failed, keeping current mappings: {}: {e}", file.display()),
+    }
+
+    /// Re-reads both files; each applies only if it changed (or `forced`, on SIGHUP) and parses.
+    fn reload(&mut self, forced: bool) {
+        self.reload_mappings(forced);
+        self.reload_config(forced);
+    }
+
+    fn reload_mappings(&mut self, forced: bool) {
+        let file = &self.config.mappings;
+        let text = match std::fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(e) => return log!("reload failed, keeping current mappings: {}: {e}", file.display()),
+        };
+        if text == self.mappings_text && !forced {
+            return;
+        }
+        match mapping::Table::parse(&text) {
+            Ok(table) => {
+                log!("reloaded {} mappings", table.len());
+                mapping::install(table);
+                self.mappings_text = text;
+            }
+            Err(e) => log!("reload failed, keeping current mappings: {}: {e}", file.display()),
+        }
+    }
+
+    fn reload_config(&mut self, forced: bool) {
+        let path = &self.config_path;
+        let (text, config) = match read_config(path) {
+            Ok(Some(loaded)) => loaded,
+            // Never had one: nothing to report. Had one: a missing file keeps the current settings, like mappings.
+            Ok(None) if self.config_text.is_empty() => return,
+            Ok(None) => {
+                return log!("settings reload failed, keeping current settings: {}: no such file", path.display());
+            }
+            Err(e) => return log!("settings reload failed, keeping current settings: {e}"),
+        };
+        if text == self.config_text && !forced {
+            return;
+        }
+        if config.needs_restart(&self.config) {
+            log!("changes to the mappings path or the listeners take effect on restart");
+        }
+        let limits = config.limits(self.workers);
+        worker::install_limits(limits);
+        log!("reloaded settings: {}", config::describe(&limits, self.workers));
+        self.config_text = text;
     }
 }

@@ -59,7 +59,8 @@ hostroute ls
 ```
 
 You can also edit the file by hand. The running proxy reloads it on every change (inotify) or on `SIGHUP`.
-A file that fails to parse is rejected with a log line and the previous mappings stay in effect.
+A file that fails to parse is rejected with a log line and the previous mappings stay in effect. So is a deleted
+file: the proxy logs it and keeps routing with the current mappings until the file is back.
 Open connections are never affected by a reload.
 
 ## Installing
@@ -74,8 +75,8 @@ sudo systemctl enable --now hostroute
 ```
 
 The package does not start the service by itself, because the service takes ports 80 and 443. Upgrades restart a
-running instance. `/etc/hostroute/mappings` is kept across upgrades. On removal the deb keeps it (purge deletes it)
-and the rpm saves it as `mappings.rpmsave`.
+running instance. `/etc/hostroute/mappings` and `/etc/hostroute/hostroute.conf` are kept across upgrades. On
+removal the deb keeps them (purge deletes them) and the rpm saves changed ones as `.rpmsave`.
 
 From a tarball or a source build, put the files where the packages would:
 
@@ -84,14 +85,33 @@ sudo install -Dm755 hostroute /usr/bin/hostroute
 sudo install -Dm755 contrib/hostroute-routing.sh /usr/libexec/hostroute/hostroute-routing.sh
 sudo install -Dm644 contrib/hostroute.service /usr/lib/systemd/system/hostroute.service
 sudo install -Dm644 packaging/mappings /etc/hostroute/mappings
+sudo install -Dm644 packaging/hostroute.conf /etc/hostroute/hostroute.conf
 sudo systemctl daemon-reload && sudo systemctl enable --now hostroute
 ```
 
 ## Running
 
-By default it listens for plain HTTP on tcp `[::]:80`, TLS on tcp `[::]:443` and QUIC on udp `[::]:443` (dual
-stack). `--http ADDR:PORT`, `--tls ADDR:PORT` and `--udp ADDR:PORT` replace the defaults. Each TCP port accepts
-only its own protocol: TLS sent to the HTTP port, or plain HTTP to the TLS port, is refused like malformed input. `SIGTERM` stops accepting and exits once open connections finish.
+`hostroute run` takes its settings from `/etc/hostroute/hostroute.conf` (`-c FILE` for another path). Every setting
+is optional, and without the file it runs on the defaults. The package ships a commented copy that lists them all:
+
+```
+#mappings = /etc/hostroute/mappings   # the domain -> backend file
+#http = [::]:80                       # listeners; repeat a key for several addresses
+#tls = [::]:443
+#udp = [::]:443                       # QUIC (HTTP/3)
+#max-handshakes = 32768               # see Hostile traffic (default 4096 per CPU)
+#handshake-timeout = 10
+#udp-idle-timeout = 300
+```
+
+- **Listeners:** each TCP port accepts only its own protocol. TLS sent to an `http` port, or plain HTTP to a `tls`
+  port, is refused like malformed input. Setting any listener replaces all three defaults, so list every one you
+  want.
+- **Applying changes:** the limits apply as soon as the file is saved (or on `systemctl reload hostroute`), to new
+  connections. The mappings path and the listeners apply on restart. A file that fails to parse, or an unknown
+  setting, is rejected with a log line, and the current settings stay. Every start and reload logs the limits in
+  effect and the most memory they allow.
+- **Stopping:** `SIGTERM` stops accepting and exits once open connections finish.
 
 ### Network requirements
 
@@ -103,14 +123,26 @@ host**. This holds when the proxy runs on the host the backends live on:
   rewrites the source address, so the real client IP would be lost. Point the mapping at the node, i.e. the
   LXD container IP. Replies go back through Docker's NAT, then the node's default route, to the proxy host.
 
-`contrib/hostroute-routing.sh` (run by the systemd unit) adds an nftables rule and a policy route. Together they
-deliver replies addressed to client IPs to the proxy's sockets instead of forwarding them. Needs
-`CAP_NET_ADMIN`.
+`contrib/hostroute-routing.sh` (run as root by the systemd unit before start and after stop) delivers replies
+addressed to client IPs to the proxy's sockets instead of forwarding them. It changes exactly this on the host:
 
-**Give backends addresses in both IP versions.** The proxy can only connect from the client's own address when
-the backend has an address of the same version. An IPv6 visitor to an IPv4-only backend still gets through, but
-that backend sees the proxy's address instead, and the proxy logs a warning naming it. LXD bridges give
-containers IPv6 by default.
+| Change | Scope |
+|---|---|
+| nftables table `inet hostroute`: packets that belong to one of the proxy's transparent sockets get mark `0x4852` | only packets for the proxy's own connections; other traffic, including traffic forwarded to and from containers, is not touched |
+| policy rule `fwmark 0x4852 lookup 18514`, and table `18514` routing everything to the local stack (IPv4 and IPv6) | only packets carrying that mark |
+| sysctl `net.ipv4.tcp_migrate_req = 1` (kernel 5.14+; covers IPv6 too) | every program on the host that shares a port through `SO_REUSEPORT`: when one of its listeners closes, connections still queued on it move to another listener instead of being reset |
+
+On stop it removes the table, the rule and table `18514`, and leaves `tcp_migrate_req` on. All of this lives in
+the host's network stack: LXD containers and VMs have their own, so nothing inside them (a tenant's nginx, for
+example) sees any of it. It only matters if the host itself runs other software that marks packets or uses policy
+routing (a Kubernetes network plugin, `wg-quick` with a full tunnel, another transparent proxy), or that relies on
+`tcp_migrate_req` being off; check that mark `0x4852` and table `18514` are free there.
+
+**Tenants on the same bridge cannot reach each other through the shared address.** A container calling another
+tenant's domain reaches the proxy, which connects to the other container from the caller's own IP. That container
+then answers the caller directly over the bridge, bypassing the proxy, and the connection fails (the same happens
+for a container calling its own domain). Let tenants reach each other by their internal addresses (for example
+with internal DNS), or put tenants on separate subnets, whose replies route back through the host and the proxy.
 
 The service runs as an unprivileged dynamic user with only `CAP_NET_ADMIN` (transparent sockets) and
 `CAP_NET_BIND_SERVICE` (ports 80 and 443), sandboxed by systemd. Only the routing helper runs as root.
@@ -137,21 +169,24 @@ The service runs as an unprivileged dynamic user with only `CAP_NET_ADMIN` (tran
   3. Datagrams are relayed unmodified, batched with UDP GRO and GSO.
 - The mapping is swapped atomically. Workers check a generation counter and do not lock on the hot path.
 
-Timeouts: 10 s for a TCP client to send its first bytes and for the backend to accept. 5 s for a QUIC
-ClientHello. UDP flows end after 300 s of silence, or 30 s while the proxy is draining. Relayed TCP connections
-have no idle timeout, like NAT: a quiet WebSocket stays up for as long as both ends keep it. A peer that vanishes
-is detected by TCP keepalive after about 7 minutes.
+Timeouts: 10 s for a TCP client to send its first bytes and for the backend to accept (`handshake-timeout`). 5 s
+for a QUIC ClientHello. UDP flows end after 300 s of silence (`udp-idle-timeout`), or 30 s while the proxy is
+draining. Relayed TCP connections have no idle timeout, like NAT: a quiet WebSocket stays up for as long as both ends
+keep it. A peer that vanishes is detected by TCP keepalive after about 7 minutes.
 
 ## Hostile traffic
 
 - **Refused connections are reset (RST), never answered.** This covers an unknown name, malformed first bytes
   (including the wrong protocol for the port, and a TLS or QUIC server name that is not a valid hostname), a
-  timeout, and an unreachable backend. Only a request that carries no name at all goes to `*`. Not a byte is sent back, and unlike a normal close, a reset leaves no
-  TIME_WAIT socket on the proxy, so scanners cannot pile those up. The proxy never answers a UDP datagram on its
+  timeout, and an unreachable backend. Only a request that carries no name at all goes to `*`. Not a byte is sent
+  back, and unlike a normal close, a reset leaves no TIME_WAIT socket on the proxy, so scanners cannot pile those up. The proxy never answers a UDP datagram on its
   own either, so it cannot be used for reflection or amplification.
-- **Slow clients:** a TCP client gets 10 s and 64 reads to deliver its first bytes. Clients that connect and
-  send nothing are held by the kernel (`TCP_DEFER_ACCEPT`), not the proxy. SYN floods are the kernel's job
-  (syncookies).
+- **Slow clients:** a TCP client gets 10 s and 64 reads to deliver its first bytes. At most 4096 connections per CPU
+  may be in that phase at once (`max-handshakes` sets the total; each buffers up to 32 KB, so the default
+  bounds that memory to 128 MB per CPU, and the startup log prints the bound in effect). Beyond that the oldest is
+  reset. Real clients finish in milliseconds, so under a slowloris flood the oldest are the attacker's and real
+  clients keep getting through. Clients that connect and send nothing are held by the kernel (`TCP_DEFER_ACCEPT`),
+  not the proxy. SYN floods are the kernel's job (syncookies).
 - **Spoofed QUIC:** Initial keys are public, so a spoofed source can open a flow. A new flow therefore stays
   unconfirmed until the client sends a packet addressed to the connection ID the backend chose, which only a
   client that really receives the backend's replies knows. Unconfirmed flows live 10 s. Each worker keeps at
@@ -224,12 +259,30 @@ Setup, reproducible with `tests/bench/run.sh` (`PROXY_CORES`, `ROUNDS`, `DURATIO
 - QUIC connection migration (the client changing IP or port mid-connection) is not followed. The client falls
   back to a new connection.
 - HTTP/2 over cleartext with prior knowledge (`h2c`) has no Host header and goes to `*`.
-- **Certificates shared across backends.** If one certificate covers names that map to different backends (a
-  wildcard, for example), browsers may send requests for one name over an existing HTTP/2 connection to another.
-  This is HTTP/2 connection coalescing, and those requests reach the wrong backend. Use separate certificates per
-  backend, or have backends answer `421 Misdirected Request` for hosts they don't serve, which makes the browser
-  open a new connection.
-- Upgrading the binary with `systemctl restart` stops accepting until the new process starts.
+- **Routing is decided once per connection**, by its first request or TLS handshake; later requests on the same
+  connection go to the same backend whatever their `Host`. Browsers never reuse an HTTP/1.1 connection for
+  another name. Over HTTP/2 and HTTP/3 they do (connection coalescing), when the name resolves to the same IP,
+  which every tenant here shares, and the certificate the backend presented also covers it: a wildcard or a
+  certificate listing several tenants' names. Those requests then reach the backend of the connection's first
+  name. So give each backend a certificate covering only the names mapped to it, and have backends answer
+  `421 Misdirected Request` for hosts they don't serve: the browser then retries on a new connection, which the
+  proxy routes correctly. With nginx, a catch-all server does both:
+
+  ```nginx
+  server {
+      listen 443 ssl default_server;
+      http2 on;
+      ssl_reject_handshake on;   # no certificate for names this server does not know
+      return 421;                # a known connection asking for a host this server does not serve
+  }
+  ```
+- **Upgrading** with `systemctl restart` stops accepting new connections until the old process has drained (its
+  open connections finished, or `TimeoutStopSec`, 60 s, passed) and the new one has started. Settings and
+  mappings changes need no restart.
+- **One backend address per mapping line.** A mapping line takes a single IP. Once the proxy has an IPv6 address
+  in DNS (an AAAA record), visitors using the IP version the backend's mapped address lacks reach it from the
+  proxy's own address, not their own. Until then (A records only), every visitor arrives over IPv4 and this
+  never happens.
 
 ## Tests
 

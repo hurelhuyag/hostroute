@@ -32,6 +32,11 @@ jobs:
         run: |
           [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
             || { echo "tag $GITHUB_REF_NAME is not vMAJOR.MINOR.PATCH[-PRERELEASE]"; exit 1; }
+      # Checked at release time against today's advisory database, not whenever CI last ran: a release never ships
+      # a dependency with a known vulnerability. Same cargo-audit version as CI.
+      - run: cargo install cargo-audit --locked --version 0.23.0
+      - name: Known vulnerabilities in dependencies (RustSec)
+        run: cargo audit
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked

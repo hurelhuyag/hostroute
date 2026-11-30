@@ -12,6 +12,7 @@ install -Dm755 /work/target/release/hostroute /usr/bin/hostroute
 install -Dm755 /work/contrib/hostroute-routing.sh /usr/libexec/hostroute/hostroute-routing.sh
 install -Dm644 /work/contrib/hostroute.service /usr/lib/systemd/system/hostroute.service
 install -Dm644 /work/packaging/mappings /etc/hostroute/mappings
+install -Dm644 /work/packaging/hostroute.conf /etc/hostroute/hostroute.conf
 hostroute add www.example.test,quic.example.test 10.10.0.5 > /dev/null
 for _ in $(seq 300); do grep -q ready /tmp/sni/backend.log && break; sleep 0.1; done
 

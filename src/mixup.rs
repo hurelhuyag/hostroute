@@ -20,7 +20,7 @@ use crate::quic::V1;
 use crate::quic::tests::initial_datagram;
 use crate::sniff::tests::{client_hello_msg, records};
 use crate::sys;
-use crate::worker::{SHUTDOWN, UDP_REUSE_QUIET, Worker};
+use crate::worker::{Limits, SHUTDOWN, UDP_REUSE_QUIET, Worker};
 
 const TENANTS: usize = 6;
 /// Every backend starts its reply with an 8-byte tag naming its tenant and protocol.
@@ -176,6 +176,10 @@ struct Proxy {
 
 /// `n` workers sharing an HTTP, a TLS and a UDP port on `[::1]` through SO_REUSEPORT, as in production.
 fn start(n: usize, tcp: bool, udp: bool) -> Proxy {
+    start_with(n, tcp, udp, Limits::default())
+}
+
+fn start_with(n: usize, tcp: bool, udp: bool, limits: Limits) -> Proxy {
     backends();
     let any: SocketAddr = "[::1]:0".parse().unwrap();
     let mut p = Proxy { http: any, tls: any, udp: any, workers: Vec::new() };
@@ -196,7 +200,7 @@ fn start(n: usize, tcp: bool, udp: bool) -> Proxy {
         }
         let wake = sys::eventfd().unwrap();
         let raw = wake.raw();
-        let worker = Worker::new(tcp_fds, udp_fds, wake, 1 << 20).unwrap();
+        let worker = Worker::new(tcp_fds, udp_fds, wake, 1 << 20, limits).unwrap();
         p.workers.push((thread::spawn(move || worker.run()), raw));
     }
     p
@@ -463,4 +467,33 @@ fn reset_after_half_close_reaches_the_backend() {
         assert!(Instant::now() < deadline, "the client's reset never reached the backend");
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// A slowloris crowd filling every handshake slot of a worker does not lock real clients out: the oldest stalled
+/// connection is reset to make room, and the newcomer is served.
+#[test]
+fn stalled_handshakes_make_room_for_new_clients() {
+    let limits = Limits { handshakes: 200, ..Limits::default() };
+    let proxy = start_with(1, true, false, limits);
+    let stalled: Vec<TcpStream> = (0..limits.handshakes)
+        .map(|_| {
+            let mut s = TcpStream::connect(proxy.http).unwrap();
+            s.write_all(b"GET / HTTP/1.1\r\nHost: tenant0.test\r\n").unwrap(); // never finished
+            s
+        })
+        .collect();
+    // Every stalled connection has been accepted before the real client arrives.
+    thread::sleep(Duration::from_millis(500));
+    let mut s = TcpStream::connect(proxy.http).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: tenant0.test\r\n\r\n").unwrap();
+    let mut tag = [0u8; TAG];
+    s.read_exact(&mut tag).expect("a real client is served while every handshake slot was taken");
+    assert_eq!(tag[..], self::tag(0, "http")[..]);
+    let alive = |mut s: &TcpStream| {
+        s.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        matches!(s.read(&mut [0u8; 1]), Err(e) if e.kind() == ErrorKind::WouldBlock)
+    };
+    assert!(!alive(&stalled[0]), "the oldest stalled connection was not reset");
+    assert!(alive(stalled.last().unwrap()), "a newer stalled connection was reset instead of the oldest");
 }
