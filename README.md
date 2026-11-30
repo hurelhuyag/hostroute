@@ -16,6 +16,15 @@ two ports. hostroute does the sharing. It looks only at the domain each connecti
 connection, untouched, to that tenant's own server, which still sees the visitor's real IP as if it had an address
 of its own.
 
+I looked at the existing tools first: nginx, HAProxy, Traefik, and sniproxy. Each covered part of the job, but the
+tradeoffs added up:
+- a full proxy configuration to maintain for what is really a domain-to-IP table
+- plain HTTP that can only be routed by `Host` if the proxy takes over the request
+- no QUIC passthrough
+- a project that is no longer maintained
+
+I kept asking why nothing simply did this one thing, so I wrote it.
+
 ## Mapping file
 
 `/etc/hostroute/mappings` (override with `-f FILE`), one backend per line:
@@ -212,3 +221,8 @@ The torture suite runs, with legitimate traffic alongside each attack:
 - an 8-cycle leak test
 
 The leak test uses a `leak-check` build feature that counts live heap bytes.
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE). Release artifacts also include the licenses of the bundled dependencies
+(`THIRD-PARTY-LICENSES`).

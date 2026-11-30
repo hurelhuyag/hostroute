@@ -3,6 +3,7 @@ name = "hostroute"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
+license = "Apache-2.0"
 description = "Linux TCP/UDP passthrough proxy that routes by TLS SNI, HTTP Host and QUIC SNI, preserving the client IP"
 keywords = ["proxy", "sni", "quic", "tproxy", "load-balancer"]
 categories = ["network-programming", "command-line-utilities"]
