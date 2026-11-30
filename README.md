@@ -182,6 +182,11 @@ Setup, reproducible with `tests/bench/run.sh` (`PROXY_CORES`, `ROUNDS`, `DURATIO
 - QUIC connection migration (the client changing IP or port mid-connection) is not followed. The client falls
   back to a new connection.
 - HTTP/2 over cleartext with prior knowledge (`h2c`) has no Host header and goes to `*`.
+- **Certificates shared across backends.** If one certificate covers names that map to different backends (a
+  wildcard, for example), browsers may send requests for one name over an existing HTTP/2 connection to another.
+  This is HTTP/2 connection coalescing, and those requests reach the wrong backend. Use separate certificates per
+  backend, or have backends answer `421 Misdirected Request` for hosts they don't serve, which makes the browser
+  open a new connection.
 - Upgrading the binary with `systemctl restart` stops accepting until the new process starts.
 
 ## Tests
