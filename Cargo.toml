@@ -1,6 +1,7 @@
 [package]
 name = "hostroute"
-version = "0.1.0"
+# Release versions come from the git tag (see .github/workflows/release.yml); this one is never edited.
+version = "0.0.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
