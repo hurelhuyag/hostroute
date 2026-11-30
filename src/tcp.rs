@@ -607,6 +607,27 @@ mod tests {
     }
 
     #[test]
+    fn pipe_pool_stays_within_its_allowance() {
+        let mut pool = PipePool { allowed: 2, ..PipePool::default() };
+        let (a, b) = (pool.take().unwrap(), pool.take().unwrap());
+        assert!(pool.take().is_err(), "a third pipe would exceed the worker's descriptor share");
+        assert_eq!(pool.fds(), 4);
+        pool.give(a, true);
+        let a = pool.take().expect("a free pipe is reused, at no new descriptor");
+        assert_eq!(pool.fds(), 4);
+        // The share shrinks (more connections): nothing new is created until enough is given back.
+        pool.allowed = 1;
+        pool.give(a, true);
+        pool.give(b, true);
+        let a = pool.take().unwrap();
+        let b = pool.take().unwrap();
+        assert!(pool.take().is_err());
+        pool.give(a, false);
+        pool.give(b, false);
+        assert_eq!(pool.fds(), 0);
+    }
+
+    #[test]
     fn failed_transfer_never_returns_its_pipe() {
         let mut pool = PipePool::default();
         let mut d = Dir::default();
