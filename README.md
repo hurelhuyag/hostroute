@@ -160,6 +160,96 @@ with internal DNS), or put tenants on separate subnets, whose replies route back
 The service runs as an unprivileged dynamic user with only `CAP_NET_ADMIN` (transparent sockets) and
 `CAP_NET_BIND_SERVICE` (ports 80 and 443), sandboxed by systemd. Only the routing helper runs as root.
 
+## Recommended backend setup
+
+hostroute hands each connection to the backend untouched, so the backend's web server decides what it serves.
+Each tenant's backend should:
+
+- **Serve only its own names, and answer `421` to every other host, on every request.** hostroute routes a
+  connection by its first request; a client can ask for another tenant's host later on the same connection, and
+  browsers may reuse an HTTP/2 or HTTP/3 connection for another name (see [Limits](#limits)).
+- **Present a certificate covering only the names mapped to it.** `hostroute check` verifies this (see
+  [Certificate check](#certificate-check)).
+- **Read the visitor's IP from the connection** (`$remote_addr` in nginx), and pass it on to the application behind
+  it in `X-Real-IP` / `X-Forwarded-For`. There is no PROXY protocol header and no `real_ip` configuration to set up.
+- **Have both an IPv4 and an IPv6 address**, so every visitor's IP is preserved (see [Limits](#limits)).
+- **Accept connections promptly**: a backend slow to accept is the weak spot under a slow-client flood (see
+  [Hostile traffic](#hostile-traffic)).
+
+A tenant whose site is `www.example.com`, with the bare `example.com` redirecting to it (its mapping line:
+`example.com,www.example.com 10.0.50.2`), using nginx in front of its application:
+
+```nginx
+# Every name this backend does not serve is refused: an unknown TLS name at the handshake, and a request for
+# another host with 421, also later on an open connection.
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    listen 443 quic reuseport default_server;       # HTTP/3 (QUIC); drop the quic lines if it is not used
+    listen [::]:443 quic reuseport default_server;
+    http2 on;
+    ssl_reject_handshake on;
+    return 421;
+}
+
+# Plain HTTP, both names: to the site, over HTTPS.
+server {
+    listen 80;
+    listen [::]:80;
+    server_name example.com www.example.com;
+    return 301 https://www.example.com$request_uri;
+}
+
+# The bare domain over HTTPS: to the site. It needs the certificate too: a browser completes the TLS handshake
+# before it can be redirected.
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    listen 443 quic;
+    listen [::]:443 quic;
+    http2 on;
+    server_name example.com;
+
+    ssl_certificate     /etc/ssl/example.com/fullchain.pem;   # covers example.com and www.example.com only
+    ssl_certificate_key /etc/ssl/example.com/privkey.pem;
+    return 301 https://www.example.com$request_uri;
+}
+
+# The site.
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    listen 443 quic;
+    listen [::]:443 quic;
+    http2 on;
+    server_name www.example.com;
+
+    ssl_certificate     /etc/ssl/example.com/fullchain.pem;
+    ssl_certificate_key /etc/ssl/example.com/privkey.pem;
+    add_header Alt-Svc 'h3=":443"; ma=86400';              # tells browsers HTTP/3 is available
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;                   # the tenant's application
+        proxy_set_header Host $host;
+        # $remote_addr is the visitor's own IP (hostroute is transparent); pass it on to the application.
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+Checked with nginx 1.28:
+- `http://example.com/a?b`, `http://www.example.com/a?b` and `https://example.com/a?b` all redirect (301) to
+  `https://www.example.com/a?b`.
+- `https://www.example.com/` reaches the application. It gets the visitor's IP in `X-Real-IP` and
+  `X-Forwarded-For`, the original `Host`, and `X-Forwarded-Proto: https`.
+- A request for another host gets 421, also as the second request on an open HTTP/1.1 connection, and as another
+  `:authority` on an HTTP/2 connection.
+- A TLS handshake for an unknown name is refused.
+
 ## How it works
 
 - One event loop per CPU, pinned. Each has its own `SO_REUSEPORT` listeners, steered by `SO_INCOMING_CPU`.
@@ -371,18 +461,11 @@ failed, which monitoring sees. It needs the `openssl` command, and costs one TLS
   certificate listing several tenants' names. Those requests then reach the backend of the connection's first
   name. So give each backend a certificate covering only the names mapped to it; to share one certificate across
   tenants, serve it from one backend, map all its names there, and forward from that backend. `hostroute check`
-  verifies this (see [Certificate check](#certificate-check)). As a second line of defense, have backends answer
-  `421 Misdirected Request` for hosts they don't serve: the browser then retries on a new connection, which the
-  proxy routes correctly. With nginx, a catch-all server does both:
-
-  ```nginx
-  server {
-      listen 443 ssl default_server;
-      http2 on;
-      ssl_reject_handshake on;   # no certificate for names this server does not know
-      return 421;                # a known connection asking for a host this server does not serve
-  }
-  ```
+  verifies this (see [Certificate check](#certificate-check)). Every backend must also answer
+  `421 Misdirected Request` for hosts it doesn't serve, on every request: that stops a coalesced browser request
+  (the browser retries on a new connection, which the proxy routes correctly), and a client that sends another
+  tenant's `Host` on a second request of a plain-HTTP or TLS keep-alive connection. With nginx, a catch-all server
+  does it; see [Recommended backend setup](#recommended-backend-setup).
 - **Upgrading** with `systemctl restart` stops accepting new connections until the old process has drained (its
   open connections finished, or `TimeoutStopSec`, 60 s, passed) and the new one has started. Settings and
   mappings changes need no restart.
