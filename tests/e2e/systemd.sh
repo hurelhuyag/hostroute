@@ -35,6 +35,10 @@ check "transparent TLS through the sandboxed service" "peer=198.51.100.2 backend
     in_client $CURL https://www.example.test/
 check "QUIC through the sandboxed service" "peer=198.51.100.2 backend=quic" \
     in_client python3 /work/tests/e2e/quic_client.py 198.51.100.1 quic.example.test peer
+check "hostroute status reaches the sandboxed service" "1" \
+    sh -c "hostroute status | grep -cE '^  10\.10\.0\.5:443 +[0-9]+ +[1-9]'"
+check "status socket is in the RuntimeDirectory, owner-only" "srw------- 700" \
+    sh -c "echo \$(stat -c %A /run/hostroute/status.sock) \$(stat -c %a /run/hostroute)"
 
 hostroute add api.example.test 10.10.0.6 8080 8443 > /dev/null
 sleep 0.5
@@ -56,6 +60,7 @@ journalctl -u hostroute-check --no-pager | grep -q "unsupported config: same TLS
 systemctl stop hostroute
 check "service stops" "inactive" systemctl is-active hostroute
 check "routing removed by ExecStopPost" "0" sh -c "nft list tables | grep -c 'inet hostroute'"
+check "status socket removed on stop" "gone" sh -c "test -e /run/hostroute/status.sock && echo present || echo gone"
 check "certificate check timer stops with the service" "inactive" systemctl is-active hostroute-check.timer
 
 echo "--- systemd-analyze security (lower is better)"

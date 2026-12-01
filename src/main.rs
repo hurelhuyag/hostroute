@@ -19,22 +19,29 @@ mod mixup;
 mod quic;
 mod slab;
 mod sniff;
+mod status;
 mod sys;
 mod tcp;
 mod udp;
 mod worker;
 
-use std::io::ErrorKind;
+use std::collections::BTreeMap;
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::SocketAddr;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use config::Config;
 use mapping::Proto;
-use worker::{SHUTDOWN, Worker};
+use status::Snapshot;
+use worker::{Limits, SHUTDOWN, Worker};
 
 const USAGE: &str = "\
 usage:
@@ -43,6 +50,7 @@ usage:
   hostroute remove [-c CONFIG | -f FILE] DOMAIN[,DOMAIN...] [IP [HTTP_PORT TLS_PORT]]
   hostroute ls     [-c CONFIG | -f FILE]
   hostroute check  [-c CONFIG | -f FILE]
+  hostroute status [-c CONFIG]
 
 FILE is the mapping file the proxy uses: the `mappings` setting of CONFIG (default /etc/hostroute/hostroute.conf),
 or /etc/hostroute/mappings without one. It holds one backend per line:
@@ -54,6 +62,8 @@ A domain may be `*.example.com` (any subdomain) or `*` (everything else, and cli
 `check` connects to every backend's TLS port as a browser would and reports certificates that cover names mapped
 to other backends (browsers would send those names' requests there). Exit status: 0 none found, 1 some found,
 2 the check is incomplete (some names could not be checked, or it could not run).
+`status` asks the running proxy for its state now and its counters since start: connections by protocol, why
+connections were refused, and per backend its open connections, traffic, connect times and failures. Root only.
 
 `run` takes its settings from CONFIG (default /etc/hostroute/hostroute.conf; all settings are optional, and
 without the file it runs on defaults): the mappings path, the listeners (plain HTTP on tcp [::]:80, TLS on
@@ -79,7 +89,7 @@ fn main() {
     };
     let (mappings, config) = (take("-f"), take("-c"));
     let Some((command, rest)) = args.split_first() else { usage_error("missing command") };
-    if command == "run" && mappings.is_some() {
+    if matches!(command.as_str(), "run" | "status") && mappings.is_some() {
         usage_error(
             "`run` reads the mappings path from its config file (`mappings = FILE`); -f is for add, remove, ls",
         );
@@ -94,6 +104,7 @@ fn main() {
     };
     let result = match command.as_str() {
         "run" if rest.is_empty() => run(config),
+        "status" if rest.is_empty() => status_command(config.as_deref()),
         "add" if rest.len() >= 2 => file().and_then(|f| cli::add(&f, rest)),
         "remove" if !rest.is_empty() => file().and_then(|f| cli::remove(&f, rest)),
         "ls" if rest.is_empty() => file().and_then(|f| cli::list(&f)),
@@ -114,7 +125,7 @@ fn main() {
             return;
         }
         "run" => usage_error("`run` takes only -c CONFIG; listeners and limits are set in the config file"),
-        "add" | "remove" | "ls" | "check" => usage_error(&format!("wrong arguments for `{command}`")),
+        "add" | "remove" | "ls" | "check" | "status" => usage_error(&format!("wrong arguments for `{command}`")),
         _ => usage_error(&format!("unknown command `{command}`")),
     };
     match result {
@@ -135,6 +146,46 @@ fn mappings_path(config_path: Option<&Path>) -> Result<PathBuf, String> {
         Ok(None) => Ok(PathBuf::from(config::DEFAULT_MAPPINGS)),
         Err(e) => Err(format!("{e} (fix it, or name the mapping file with -f FILE)")),
     }
+}
+
+/// `hostroute status`: asks the running proxy, over its status socket, for its report.
+fn status_command(config_path: Option<&Path>) -> Result<String, String> {
+    let path = config_path.map_or_else(|| PathBuf::from(config::DEFAULT_PATH), Path::to_path_buf);
+    let socket = match read_config(&path)? {
+        Some((_, c)) => c.status_socket,
+        None if config_path.is_some() => return Err(format!("{}: no such file", path.display())),
+        None => PathBuf::from(config::DEFAULT_STATUS_SOCKET),
+    };
+    let mut stream = UnixStream::connect(&socket).map_err(|e| match e.kind() {
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused => {
+            format!("hostroute is not running (no status socket at {})", socket.display())
+        }
+        ErrorKind::PermissionDenied => format!("{}: permission denied (run as root)", socket.display()),
+        _ => format!("{}: {e}", socket.display()),
+    })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut report = String::new();
+    stream.read_to_string(&mut report).map_err(|e| format!("reading the status: {e}"))?;
+    match report.strip_prefix("error: ") {
+        Some(e) => Err(e.trim_end().to_string()),
+        None => Ok(report),
+    }
+}
+
+/// The socket `hostroute status` connects to: owner-only, replacing a stale one left by an earlier run.
+fn open_status_socket(path: &Path) -> io::Result<UnixListener> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path)?,
+        Ok(_) => return Err(io::Error::new(ErrorKind::AlreadyExists, "exists and is not a socket")),
+        Err(_) => {}
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
 }
 
 /// Reads and parses the settings file. `Ok(None)`: the file does not exist.
@@ -186,6 +237,7 @@ fn run(config_path: Option<PathBuf>) -> Result<String, String> {
     let reserve = (nofile / 4).min(1024);
     let fd_budget = (nofile - reserve) / cpus.len();
     let limits = config.limits(cpus.len());
+    let (status_tx, status_rx) = mpsc::channel();
     let mut workers = Vec::new();
     let mut wakes = Vec::new();
     for (i, &cpu) in cpus.iter().enumerate() {
@@ -197,8 +249,8 @@ fn run(config_path: Option<PathBuf>) -> Result<String, String> {
         let udp_fds = config.udp.iter().map(|a| listen(a, true)).collect::<Result<Vec<_>, _>>()?;
         let wake = sys::eventfd().map_err(|e| format!("eventfd: {e}"))?;
         wakes.push(wake.raw());
-        let worker =
-            Worker::new(tcp_fds, udp_fds, wake, fd_budget, limits).map_err(|e| format!("worker setup: {e}"))?;
+        let worker = Worker::new(tcp_fds, udp_fds, wake, fd_budget, limits, status_tx.clone())
+            .map_err(|e| format!("worker setup: {e}"))?;
         let handle = thread::Builder::new()
             .name(format!("worker-{i}"))
             .spawn(move || {
@@ -217,9 +269,27 @@ fn run(config_path: Option<PathBuf>) -> Result<String, String> {
         .collect();
     log!("listening on {} with {} workers, {fd_budget} file descriptors each", addrs.join(", "), workers.len());
     log!("limits: {}", config::describe(&limits, workers.len()));
+    let status = open_status_socket(&config.status_socket)
+        .inspect_err(|e| {
+            log!("status socket {}: {e}; `hostroute status` will not work", config.status_socket.display())
+        })
+        .ok();
 
-    let mut state =
-        Control { config_path, config_text, config, mappings_text: text, workers: workers.len(), wakes: &wakes };
+    let now = Instant::now();
+    let mut state = Control {
+        config_path,
+        config_text,
+        config,
+        mappings_text: text,
+        workers: workers.len(),
+        wakes: &wakes,
+        limits,
+        started: now,
+        mappings_loaded: now,
+        reload_failures: 0,
+        status,
+        status_rx,
+    };
     state.run(signals.raw(), workers);
     Ok(String::new())
 }
@@ -235,6 +305,14 @@ struct Control<'a> {
     mappings_text: String,
     workers: usize,
     wakes: &'a [RawFd],
+    /// The limits in effect (the latest settings reload).
+    limits: Limits,
+    started: Instant,
+    mappings_loaded: Instant,
+    /// Reloads of either file that failed and left the previous version in effect.
+    reload_failures: u64,
+    status: Option<UnixListener>,
+    status_rx: Receiver<Snapshot>,
 }
 
 impl Control<'_> {
@@ -260,7 +338,11 @@ impl Control<'_> {
             } else {
                 -1
             };
-            let [signal_ready, watch_ready] = sys::poll_readable([signals, watch_fd], timeout);
+            let status_fd = self.status.as_ref().map_or(-1, |l| l.as_raw_fd());
+            let [signal_ready, watch_ready, status_ready] = sys::poll_readable([signals, watch_fd, status_fd], timeout);
+            if status_ready {
+                self.answer_status(&workers, stopping);
+            }
             if signal_ready {
                 while let Some(signal) = sys::read_signal(signals) {
                     if signal == libc::SIGUSR1 {
@@ -270,6 +352,7 @@ impl Control<'_> {
                         self.reload(true);
                     } else if stopping {
                         log!("second stop signal, exiting with connections still open");
+                        self.remove_status_socket();
                         exit(0);
                     } else {
                         stopping = true;
@@ -289,8 +372,75 @@ impl Control<'_> {
             }
             if stopping && workers.iter().all(|w| w.is_finished()) {
                 log!("all connections closed, exiting");
+                self.remove_status_socket();
                 return;
             }
+        }
+    }
+
+    /// Answers every waiting `hostroute status` request. Only root and the proxy's own user get the report.
+    fn answer_status(&mut self, workers: &[JoinHandle<()>], draining: bool) {
+        loop {
+            let Some(Ok((mut stream, _))) = self.status.as_ref().map(UnixListener::accept) else { return };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let me = unsafe { libc::geteuid() };
+            let allowed = sys::peer_uid(stream.as_raw_fd()).is_ok_and(|uid| uid == 0 || uid == me);
+            let reply = if allowed {
+                self.status_report(workers, draining)
+            } else {
+                "error: permission denied (run as root)\n".to_string()
+            };
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    }
+
+    /// Asks every worker for a snapshot (they answer on their next loop pass) and renders the merged report.
+    fn status_report(&mut self, workers: &[JoinHandle<()>], draining: bool) -> String {
+        let request = status::REQUEST.fetch_add(1, Ordering::AcqRel) + 1;
+        for &w in self.wakes {
+            sys::eventfd_signal(w);
+        }
+        let expected = workers.iter().filter(|w| !w.is_finished()).count();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut snapshots = Vec::new();
+        while snapshots.len() < expected {
+            match self.status_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(s) if s.request == request => snapshots.push(s),
+                Ok(_) => {} // a late answer to an earlier request
+                Err(_) => break,
+            }
+        }
+        let mut names: BTreeMap<SocketAddr, Vec<String>> = BTreeMap::new();
+        let mut table = mapping::Cached::new();
+        for proto in [Proto::Http, Proto::Tls] {
+            for (name, addr) in table.get().names(proto) {
+                names.entry(addr).or_default().push(name);
+            }
+        }
+        for list in names.values_mut() {
+            list.sort();
+            list.dedup();
+        }
+        let info = status::Info {
+            version: env!("CARGO_PKG_VERSION"),
+            uptime: self.started.elapsed(),
+            workers: self.workers,
+            missing: self.workers - snapshots.len(),
+            draining,
+            mappings_path: self.config.mappings.display().to_string(),
+            mappings_age: self.mappings_loaded.elapsed(),
+            reload_failures: self.reload_failures,
+            limits: config::describe(&self.limits, self.workers),
+            names,
+        };
+        let (stats, gauges) = status::merge(&snapshots);
+        status::render(&info, &stats, &gauges)
+    }
+
+    fn remove_status_socket(&self) {
+        if self.status.is_some() {
+            let _ = std::fs::remove_file(&self.config.status_socket);
         }
     }
 
@@ -304,7 +454,10 @@ impl Control<'_> {
         let file = &self.config.mappings;
         let text = match std::fs::read_to_string(file) {
             Ok(text) => text,
-            Err(e) => return log!("reload failed, keeping current mappings: {}: {e}", file.display()),
+            Err(e) => {
+                self.reload_failures += 1;
+                return log!("reload failed, keeping current mappings: {}: {e}", file.display());
+            }
         };
         if text == self.mappings_text && !forced {
             return;
@@ -314,8 +467,12 @@ impl Control<'_> {
                 log!("reloaded {} mappings", table.len());
                 mapping::install(table);
                 self.mappings_text = text;
+                self.mappings_loaded = Instant::now();
             }
-            Err(e) => log!("reload failed, keeping current mappings: {}: {e}", file.display()),
+            Err(e) => {
+                self.reload_failures += 1;
+                log!("reload failed, keeping current mappings: {}: {e}", file.display());
+            }
         }
     }
 
@@ -326,9 +483,13 @@ impl Control<'_> {
             // Never had one: nothing to report. Had one: a missing file keeps the current settings, like mappings.
             Ok(None) if self.config_text.is_empty() => return,
             Ok(None) => {
+                self.reload_failures += 1;
                 return log!("settings reload failed, keeping current settings: {}: no such file", path.display());
             }
-            Err(e) => return log!("settings reload failed, keeping current settings: {e}"),
+            Err(e) => {
+                self.reload_failures += 1;
+                return log!("settings reload failed, keeping current settings: {e}");
+            }
         };
         if text == self.config_text && !forced {
             return;
@@ -338,6 +499,7 @@ impl Control<'_> {
         }
         let limits = config.limits(self.workers);
         worker::install_limits(limits);
+        self.limits = limits;
         log!("reloaded settings: {}", config::describe(&limits, self.workers));
         self.config_text = text;
     }

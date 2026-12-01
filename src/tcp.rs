@@ -10,9 +10,11 @@
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::RawFd;
+use std::time::{Duration, Instant};
 
 use crate::mapping::{self, Proto};
 use crate::sniff::{self, Sniff};
+use crate::status::Refusal;
 use crate::sys::{self, Epoll, Fd};
 use crate::worker::{Entry, Worker, token};
 
@@ -108,6 +110,8 @@ struct Dir {
     bulk: bool,
     eof: bool,
     done: bool,
+    /// Bytes taken from the source so far (for `hostroute status`).
+    moved: u64,
 }
 
 impl Dir {
@@ -141,8 +145,20 @@ pub struct Conn {
     backend_gone: bool,
     /// Set when the backend could not be reached from the client's own address (address families differ).
     not_transparent: Option<SocketAddr>,
+    /// The backend picked for it, once routed.
+    target: Option<SocketAddr>,
+    connect_started: Option<Instant>,
+    /// Set when the backend accepted; taken by the worker for its connect-time statistics.
+    connected_in: Option<Duration>,
+    /// Why the proxy refused it, if it did (counted when it closes).
+    refusal: Option<Refusal>,
     up: Dir,
     down: Dir,
+}
+
+/// Index of a protocol in the per-protocol counters: HTTP 0, TLS 1.
+fn pi(proto: Proto) -> usize {
+    if proto == Proto::Http { 0 } else { 1 }
 }
 
 impl Worker {
@@ -164,10 +180,13 @@ impl Worker {
                     }
                 },
             };
+            self.stats.accepted[pi(proto)] += 1;
             self.evict_handshakes();
             if self.fds_in_use() + CONN_FDS > self.fd_budget {
                 let budget = self.fd_budget;
                 self.warn(format_args!("at the file descriptor limit ({budget} per worker): refusing new connections"));
+                self.stats.refuse(Refusal::DescriptorLimit, None);
+                self.stats.unrelayed[pi(proto)] += 1;
                 sys::linger0(client.raw());
                 continue;
             }
@@ -192,6 +211,10 @@ impl Worker {
                 client_gone: false,
                 backend_gone: false,
                 not_transparent: None,
+                target: None,
+                connect_started: None,
+                connected_in: None,
+                refusal: None,
                 up: Dir::default(),
                 down: Dir::default(),
             });
@@ -225,7 +248,10 @@ impl Worker {
         let mut evicted = 0;
         while self.handshaking >= self.limits.handshakes {
             let Some((_, idx, generation)) = self.handshake_timers.pop_front() else { break };
-            if matches!(self.slab.get(idx, generation), Some(Entry::Tcp(c)) if c.phase != Phase::Relay) {
+            if let Some(Entry::Tcp(c)) = self.slab.get_mut(idx, generation)
+                && c.phase != Phase::Relay
+            {
+                c.refusal = Some(Refusal::HandshakeLimit);
                 self.close_tcp(idx, Outcome::Abort);
                 evicted += 1;
             }
@@ -261,8 +287,15 @@ impl Worker {
         let tok = token(idx, generation, 1);
         let was_handshaking = c.phase != Phase::Relay;
         let (outcome, more) = drive(c, &self.ep, &mut self.table, &mut self.pipes, &mut self.buf, tok);
+        if let (Some(took), Some(target)) = (c.connected_in.take(), c.target) {
+            self.stats.backend(target).connected(took);
+        }
         if was_handshaking && c.phase == Phase::Relay {
             self.handshaking -= 1;
+            self.stats.relayed[pi(c.proto)] += 1;
+            if let Some(target) = c.target {
+                self.stats.backend(target).conns += 1;
+            }
         }
         let fallback = c.not_transparent.take().map(|target| (c.peer, target));
         if let Some((peer, target)) = fallback {
@@ -282,6 +315,7 @@ impl Worker {
         if let Some(Entry::Tcp(c)) = self.slab.get_mut(idx, generation)
             && c.phase != Phase::Relay
         {
+            c.refusal = Some(if c.phase == Phase::Sniff { Refusal::SlowClient } else { Refusal::BackendTimedOut });
             self.close_tcp(idx, Outcome::Abort);
         }
     }
@@ -292,6 +326,20 @@ impl Worker {
         self.tcp_conns -= 1;
         if c.phase != Phase::Relay {
             self.handshaking -= 1;
+            self.stats.unrelayed[pi(c.proto)] += 1;
+            match c.refusal {
+                Some(why) => self.stats.refuse(why, c.target),
+                None => self.stats.client_left += 1,
+            }
+        } else if how == Outcome::Close {
+            self.stats.relay_closed += 1;
+        } else {
+            self.stats.relay_reset += 1;
+        }
+        if let Some(target) = c.target {
+            let b = self.stats.backend(target);
+            b.to_backend += c.up.moved;
+            b.to_client += c.down.moved;
         }
         if how == Outcome::Abort {
             sys::linger0(c.client.raw());
@@ -303,6 +351,31 @@ impl Worker {
         let clean = how == Outcome::Close;
         c.up.release(&mut self.pipes, clean);
         c.down.release(&mut self.pipes, clean);
+    }
+}
+
+impl Worker {
+    /// Adds what open TCP connections carried so far, and how many each backend has open, to a status snapshot.
+    pub(crate) fn tcp_snapshot(&self, stats: &mut crate::status::Stats) {
+        for entry in self.slab.iter() {
+            if let Entry::Tcp(c) = entry
+                && c.phase == Phase::Relay
+                && let Some(target) = c.target
+            {
+                let b = stats.backend(target);
+                b.open += 1;
+                b.to_backend += c.up.moved;
+                b.to_client += c.down.moved;
+            }
+        }
+    }
+
+    pub(crate) fn pipes_pooled(&self) -> usize {
+        self.pipes.free.len()
+    }
+
+    pub(crate) fn pipes_busy(&self) -> usize {
+        self.pipes.held
     }
 }
 
@@ -324,8 +397,18 @@ fn drive(
                 }
                 let backend = c.backend.as_ref().expect("connecting has a backend").raw();
                 match sys::get_int(backend, libc::SOL_SOCKET, libc::SO_ERROR) {
-                    Ok(0) => c.phase = Phase::Flushing,
-                    _ => return (Outcome::Abort, false),
+                    Ok(0) => {
+                        c.connected_in = c.connect_started.map(|t| t.elapsed());
+                        c.phase = Phase::Flushing;
+                    }
+                    Ok(errno) => {
+                        c.refusal = Some(Refusal::backend(errno));
+                        return (Outcome::Abort, false);
+                    }
+                    Err(_) => {
+                        c.refusal = Some(Refusal::BackendFailed);
+                        return (Outcome::Abort, false);
+                    }
                 }
             }
             Phase::Flushing => {
@@ -337,9 +420,13 @@ fn drive(
                     match sys::send(backend, &c.buf[c.sent..]) {
                         Ok(n) => c.sent += n,
                         Err(e) if sys::would_block(&e) => c.backend_wr = false,
-                        Err(_) => return (Outcome::Abort, false),
+                        Err(_) => {
+                            c.refusal = Some(Refusal::BackendFailed);
+                            return (Outcome::Abort, false);
+                        }
                     }
                 }
+                c.up.moved += c.buf.len() as u64;
                 c.buf = Vec::new();
                 c.phase = Phase::Relay;
             }
@@ -369,8 +456,14 @@ fn sniff(c: &mut Conn, ep: &Epoll, table: &mut mapping::Cached, scratch: &mut [u
     let (proto, host) = loop {
         match sniff::detect(c.proto, &c.buf) {
             Sniff::Found(proto, host) => break (proto, host),
-            Sniff::Invalid => return Outcome::Abort,
-            Sniff::Incomplete if c.buf.len() >= sniff::MAX || c.reads >= MAX_SNIFF_READS => return Outcome::Abort,
+            Sniff::Invalid => {
+                c.refusal = Some(Refusal::Malformed);
+                return Outcome::Abort;
+            }
+            Sniff::Incomplete if c.buf.len() >= sniff::MAX || c.reads >= MAX_SNIFF_READS => {
+                c.refusal = Some(Refusal::TooLong);
+                return Outcome::Abort;
+            }
             Sniff::Incomplete if !c.client_rd => return Outcome::Keep,
             Sniff::Incomplete => {}
         }
@@ -390,12 +483,24 @@ fn sniff(c: &mut Conn, ep: &Epoll, table: &mut mapping::Cached, scratch: &mut [u
             Err(_) => return Outcome::Abort,
         }
     };
-    let Some(target) = table.get().lookup(host.as_deref(), proto) else { return Outcome::Abort };
-    let Ok((backend, transparent)) = sys::connect_from(c.peer, target) else { return Outcome::Abort };
+    let Some(target) = table.get().lookup(host.as_deref(), proto) else {
+        c.refusal = Some(Refusal::UnknownName);
+        return Outcome::Abort;
+    };
+    c.target = Some(target);
+    c.connect_started = Some(Instant::now());
+    let (backend, transparent) = match sys::connect_from(c.peer, target) {
+        Ok(connected) => connected,
+        Err(e) => {
+            c.refusal = Some(Refusal::backend(e.raw_os_error().unwrap_or(0)));
+            return Outcome::Abort;
+        }
+    };
     if !transparent {
         c.not_transparent = Some(target);
     }
     if ep.add(backend.raw(), sys::EV_RW, btok).is_err() {
+        c.refusal = Some(Refusal::BackendFailed);
         return Outcome::Abort;
     }
     c.backend = Some(backend);
@@ -473,6 +578,7 @@ fn pump(
                 }
                 Ok(n) => {
                     progress = true;
+                    d.moved += n as u64;
                     d.bulk = n == COPY_CHUNK;
                     if n < COPY_CHUNK && !src_hup {
                         *src_rd = false;
@@ -505,6 +611,7 @@ fn pump(
                 }
                 Ok(n) => {
                     d.pending += n;
+                    d.moved += n as u64;
                     d.bulk = n >= COPY_CHUNK;
                     progress = true;
                 }

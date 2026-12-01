@@ -19,6 +19,7 @@ use std::time::Instant;
 
 use crate::mapping::Proto;
 use crate::quic::{self, Quic};
+use crate::status::QuicDrop;
 use crate::sys::{self, Fd};
 use crate::worker::{Entry, UDP_DRAIN_IDLE_TIMEOUT, UDP_REUSE_QUIET, Worker, token};
 
@@ -52,6 +53,10 @@ pub struct Flow {
     /// Destination Connection ID and the Source Connection IDs of the backend's long-header packets.
     cids: Vec<Vec<u8>>,
     state: State,
+    /// The backend, once established, and the bytes relayed each way (for `hostroute status`).
+    target: Option<SocketAddr>,
+    to_backend: u64,
+    to_client: u64,
 }
 
 enum State {
@@ -183,6 +188,7 @@ impl Worker {
         let Some(Entry::Udp(f)) = self.slab.get_mut(idx, generation) else { return false };
         let State::Up { backend, check } = &mut f.state else { return false };
         f.last = self.now;
+        f.to_backend += data.len() as u64;
         let confirmed = match check {
             Check::AwaitCid(cid) if addressed_to(&data[..seg.min(data.len())], cid) => {
                 *check = Check::Confirmed;
@@ -226,14 +232,17 @@ impl Worker {
         if self.draining || !quic::is_initial(d) || d.len() > MAX_QUEUED_BYTES {
             return;
         }
+        self.stats.quic_new += 1;
         if self.fds_in_use() + 1 > self.fd_budget {
             let budget = self.fd_budget;
             self.warn(format_args!("at the file descriptor limit ({budget} per worker): dropping new QUIC flows"));
+            self.stats.drop_flow(QuicDrop::DescriptorLimit);
             return;
         }
         let mut sniff = Box::<quic::Initial>::default();
         let result = sniff.feed(d);
         if result == Quic::Invalid {
+            self.stats.drop_flow(QuicDrop::Malformed);
             return;
         }
         while self.pending_flows >= MAX_PENDING {
@@ -242,7 +251,17 @@ impl Worker {
         }
         let state = State::Pending { sniff, queued: vec![d.to_vec()], queued_bytes: d.len() };
         let cids = initial_dcid(d).map(|c| vec![c.to_vec()]).unwrap_or_default();
-        let flow = Box::new(Flow { key, listener, reply_to, last: self.now, cids, state });
+        let flow = Box::new(Flow {
+            key,
+            listener,
+            reply_to,
+            last: self.now,
+            cids,
+            state,
+            target: None,
+            to_backend: 0,
+            to_client: 0,
+        });
         let (idx, generation) = self.slab.insert(Entry::Udp(flow));
         self.flows.insert(key, (idx, generation));
         self.active += 1;
@@ -263,7 +282,10 @@ impl Worker {
     fn udp_progress(&mut self, idx: usize, generation: u32, result: Quic) {
         match result {
             Quic::Need => {}
-            Quic::Invalid => self.remove_flow(idx),
+            Quic::Invalid => {
+                self.stats.drop_flow(QuicDrop::Malformed);
+                self.remove_flow(idx);
+            }
             Quic::Found(host) => {
                 if self.establish(idx, generation, host.as_deref()).is_none() {
                     self.remove_flow(idx);
@@ -272,9 +294,14 @@ impl Worker {
         }
     }
 
+    /// Opens the flow's backend socket; on failure counts why (the caller removes the flow).
     fn establish(&mut self, idx: usize, generation: u32, host: Option<&str>) -> Option<()> {
-        let target = self.table.get().lookup(host, Proto::Tls)?;
+        let Some(target) = self.table.get().lookup(host, Proto::Tls) else {
+            self.stats.drop_flow(QuicDrop::UnknownName);
+            return None;
+        };
         if self.fds_in_use() + 1 > self.fd_budget {
+            self.stats.drop_flow(QuicDrop::DescriptorLimit);
             return None;
         }
         while self.unconfirmed_flows >= MAX_UNCONFIRMED {
@@ -282,14 +309,26 @@ impl Worker {
             self.udp_unconfirmed_timeout(old, old_gen);
         }
         let Some(Entry::Udp(f)) = self.slab.get_mut(idx, generation) else { return None };
-        let (backend, transparent) = sys::udp_flow_backend(f.key.0, target).ok()?;
+        let opened = sys::udp_flow_backend(f.key.0, target)
+            .and_then(|(backend, transparent)| {
+                self.ep.add(backend.raw(), sys::EV_R, token(idx, generation, 1))?;
+                Ok((backend, transparent))
+            })
+            .ok();
+        let Some((backend, transparent)) = opened else {
+            self.stats.drop_flow(QuicDrop::BackendFailed);
+            return None;
+        };
         let client = f.key.0;
-        self.ep.add(backend.raw(), sys::EV_R, token(idx, generation, 1)).ok()?;
         if let State::Pending { queued, .. } = &f.state {
             for d in queued {
                 let _ = sys::send(backend.raw(), d);
+                f.to_backend += d.len() as u64;
             }
         }
+        f.target = Some(target);
+        self.stats.quic_relayed += 1;
+        self.stats.backend(target).flows += 1;
         f.state = State::Up { backend, check: Check::AwaitReply };
         self.pending_flows -= 1;
         self.unconfirmed_flows += 1;
@@ -312,6 +351,7 @@ impl Worker {
     /// The client proved it receives the backend's packets: the flow now lives until it goes idle.
     fn confirm(&mut self, idx: usize, generation: u32) {
         self.unconfirmed_flows -= 1;
+        self.stats.quic_confirmed += 1;
         self.idle_timers.push(Reverse((self.now + self.limits.udp_idle_timeout, idx, generation)));
         // A flow removed before its idle check (replaced by a new connection from its address) leaves the check
         // queued until due; drop such dead entries once they outnumber the live flows.
@@ -364,6 +404,7 @@ impl Worker {
                         _ => {}
                     }
                     let _ = sys::send_segments(f.listener, &self.buf[..d.len], d.seg, Some(f.reply_to));
+                    f.to_client += d.len as u64;
                 }
                 Err(_) => errors += 1,
             }
@@ -383,6 +424,7 @@ impl Worker {
         if let Some(Entry::Udp(f)) = self.slab.get_mut(idx, generation)
             && matches!(f.state, State::Pending { .. })
         {
+            self.stats.drop_flow(QuicDrop::Incomplete);
             self.remove_flow(idx);
         }
     }
@@ -391,6 +433,7 @@ impl Worker {
         if let Some(Entry::Udp(f)) = self.slab.get_mut(idx, generation)
             && f.unconfirmed()
         {
+            self.stats.drop_flow(QuicDrop::Unconfirmed);
             self.remove_flow(idx);
         }
     }
@@ -411,10 +454,31 @@ impl Worker {
         if let Some(Entry::Udp(f)) = self.slab.remove(idx) {
             self.flows.remove(&f.key);
             self.active -= 1;
+            if let Some(target) = f.target {
+                let b = self.stats.backend(target);
+                b.to_backend += f.to_backend;
+                b.to_client += f.to_client;
+            }
             match f.state {
                 State::Pending { .. } => self.pending_flows -= 1,
                 State::Up { check: Check::Confirmed, .. } => {}
                 State::Up { .. } => self.unconfirmed_flows -= 1,
+            }
+        }
+    }
+}
+
+impl Worker {
+    /// Adds what open QUIC flows carried so far, and how many each backend has open, to a status snapshot.
+    pub(crate) fn udp_snapshot(&self, stats: &mut crate::status::Stats) {
+        for entry in self.slab.iter() {
+            if let Entry::Udp(f) = entry
+                && let Some(target) = f.target
+            {
+                let b = stats.backend(target);
+                b.open_flows += 1;
+                b.to_backend += f.to_backend;
+                b.to_client += f.to_client;
             }
         }
     }

@@ -38,6 +38,11 @@ impl<T> Slab<T> {
         }
     }
 
+    /// Every live entry, in slot order.
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.slots.iter().filter_map(|(_, value)| value.as_ref())
+    }
+
     pub fn remove(&mut self, idx: usize) -> Option<T> {
         let slot = self.slots.get_mut(idx)?;
         let value = slot.1.take()?;

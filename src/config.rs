@@ -16,10 +16,13 @@ use crate::worker::Limits;
 
 pub const DEFAULT_PATH: &str = "/etc/hostroute/hostroute.conf";
 pub const DEFAULT_MAPPINGS: &str = "/etc/hostroute/mappings";
+/// Where `hostroute status` asks the running proxy (systemd's RuntimeDirectory for the unit).
+pub const DEFAULT_STATUS_SOCKET: &str = "/run/hostroute/status.sock";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub mappings: PathBuf,
+    pub status_socket: PathBuf,
     pub http: Vec<SocketAddr>,
     pub tls: Vec<SocketAddr>,
     pub udp: Vec<SocketAddr>,
@@ -34,6 +37,7 @@ impl Config {
     pub fn parse(text: &str, dir: &Path) -> Result<Config, String> {
         let mut c = Config {
             mappings: PathBuf::from(DEFAULT_MAPPINGS),
+            status_socket: PathBuf::from(DEFAULT_STATUS_SOCKET),
             http: Vec::new(),
             tls: Vec::new(),
             udp: Vec::new(),
@@ -66,6 +70,7 @@ impl Config {
             };
             match key {
                 "mappings" => c.mappings = dir.join(value),
+                "status-socket" => c.status_socket = dir.join(value),
                 "http" => c.http.push(addr()?),
                 "tls" => c.tls.push(addr()?),
                 "udp" => c.udp.push(addr()?),
@@ -96,7 +101,8 @@ impl Config {
 
     /// What only a restart can change.
     pub fn needs_restart(&self, other: &Config) -> bool {
-        (&self.mappings, &self.http, &self.tls, &self.udp) != (&other.mappings, &other.http, &other.tls, &other.udp)
+        (&self.mappings, &self.status_socket, &self.http, &self.tls, &self.udp)
+            != (&other.mappings, &other.status_socket, &other.http, &other.tls, &other.udp)
     }
 
     /// The limits each of `workers` workers enforces.
@@ -165,6 +171,8 @@ mod tests {
         assert_eq!(l.handshakes, 125);
         assert_eq!((l.handshake_timeout, l.udp_idle_timeout), (Duration::from_secs(5), Duration::from_secs(120)));
         assert_eq!(parse("mappings = /srv/m\n").unwrap().mappings, Path::new("/srv/m"));
+        assert_eq!(parse("status-socket = /tmp/s.sock").unwrap().status_socket, Path::new("/tmp/s.sock"));
+        assert_eq!(parse("").unwrap().status_socket, Path::new(DEFAULT_STATUS_SOCKET));
     }
 
     #[test]
@@ -193,6 +201,7 @@ mod tests {
         assert!(!a.needs_restart(&parse("max-handshakes = 99\nhandshake-timeout = 3").unwrap()));
         assert!(a.needs_restart(&parse("tls = [::]:443").unwrap()));
         assert!(a.needs_restart(&parse("mappings = /srv/m").unwrap()));
+        assert!(a.needs_restart(&parse("status-socket = /tmp/s.sock").unwrap()));
     }
 
     #[test]

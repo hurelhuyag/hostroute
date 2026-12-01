@@ -200,7 +200,7 @@ fn start_with(n: usize, tcp: bool, udp: bool, limits: Limits) -> Proxy {
         }
         let wake = sys::eventfd().unwrap();
         let raw = wake.raw();
-        let worker = Worker::new(tcp_fds, udp_fds, wake, 1 << 20, limits).unwrap();
+        let worker = Worker::new(tcp_fds, udp_fds, wake, 1 << 20, limits, std::sync::mpsc::channel().0).unwrap();
         p.workers.push((thread::spawn(move || worker.run()), raw));
     }
     p

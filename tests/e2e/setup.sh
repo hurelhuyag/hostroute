@@ -66,7 +66,9 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj 
     -keyout /tmp/sni/key.pem -out /tmp/sni/cert.pem 2>/dev/null
 ip netns exec backend python3 /work/tests/e2e/backend.py /tmp/sni/cert.pem /tmp/sni/key.pem > /tmp/sni/backend.log 2>&1 &
 printf '%s\n' "$MAPPINGS" > "$MAP"
-echo "mappings = $MAP" > "$CONF"
+# The status socket's directory belongs to the proxy's user, owner-only, as systemd's RuntimeDirectory would.
+install -d -o 65534 -g 65534 -m 0700 /tmp/sni/run
+printf 'mappings = %s\nstatus-socket = /tmp/sni/run/status.sock\n' "$MAP" > "$CONF"
 # Run the proxy the way the systemd unit does: unprivileged, with only CAP_NET_ADMIN and CAP_NET_BIND_SERVICE.
 CAPS=-all,+net_admin,+net_bind_service
 setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=$CAPS --ambient-caps=$CAPS --bounding-set=$CAPS \

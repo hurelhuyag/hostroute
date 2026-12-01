@@ -287,7 +287,7 @@ fn timed(f: impl FnOnce()) -> Duration {
     start.elapsed()
 }
 
-/// Inputs built to maximise parser work stay linear: one detect call over a full 32 KB buffer is cheap.
+/// Inputs built to maximise parser work stay linear: one detect call over a full sniff buffer is cheap.
 /// (The TCP path additionally caps how many times a connection may be re-parsed; see tcp::MAX_SNIFF_READS.)
 #[test]
 fn worst_case_inputs_are_cheap() {
@@ -299,7 +299,7 @@ fn worst_case_inputs_are_cheap() {
     let t = timed(|| assert_eq!(sniff::detect(Proto::Tls, &tiny_records[..sniff::MAX]), Sniff::Incomplete));
     assert!(t < budget, "1-byte TLS records: {t:?}");
 
-    // 32 KB of header lines without a Host header.
+    // A full buffer of header lines without a Host header.
     let mut headers = b"GET / HTTP/1.1\r\n".to_vec();
     while headers.len() < sniff::MAX {
         headers.extend(b"X: y\r\n");

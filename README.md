@@ -4,12 +4,14 @@
 [![Release](https://img.shields.io/github/v/release/hurelhuyag/hostroute)](https://github.com/hurelhuyag/hostroute/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-A Linux-only TCP/UDP passthrough proxy. It looks at the first bytes of each connection only to pick a backend:
-the TLS SNI, the plain-HTTP `Host` header, or the SNI inside a QUIC Initial packet. After that it moves bytes
-without reading or changing them. Backends see the client's real IP address, as if behind NAT, with no PROXY
-protocol header and no backend changes.
+A Linux-only TCP/UDP passthrough proxy. It reads only enough of each connection to pick a backend, by the
+protocol its port carries: the SNI of the TLS handshake on TLS ports (443), the `Host` header on plain-HTTP ports
+(80), the SNI inside the QUIC Initial packet on UDP. After that it moves bytes without reading or changing them.
+Backends see the client's real IP address, as if behind NAT, with no PROXY protocol header and no backend changes.
 
-The only configuration is the mapping file. It reloads on change without dropping anything.
+Day to day, the only configuration is the mapping file of domains and backends. It reloads on change without
+dropping anything. An optional settings file covers the rest (listeners, limits), and everything there has a
+default.
 
 ## Why hostroute exists
 
@@ -156,8 +158,9 @@ The service runs as an unprivileged dynamic user with only `CAP_NET_ADMIN` (tran
 - One event loop per CPU, pinned. Each has its own `SO_REUSEPORT` listeners, steered by `SO_INCOMING_CPU`.
   Workers share nothing except the mapping table.
 - TCP:
-  1. `TCP_DEFER_ACCEPT` wakes the proxy only when the first bytes have arrived. It reads the ClientHello or
-     request headers, even when they span several TLS records or reads.
+  1. `TCP_DEFER_ACCEPT` wakes the proxy only when the first bytes have arrived. On a TLS port it reads the
+     ClientHello, on a plain-HTTP port the request line and headers up to `Host`, even when they span several
+     TLS records or reads. The port decides which; other bytes are refused, never guessed at.
   2. It connects to the backend with `IP_TRANSPARENT` from the client's IP and replays those bytes.
   3. From then on `splice(2)` moves data through a pipe in each direction, so payload never enters user space.
      Each direction closes on its own (half-close, like HAProxy and Envoy; nginx needs `proxy_half_close on`):
@@ -186,11 +189,16 @@ keep it. A peer that vanishes is detected by TCP keepalive after about 7 minutes
   back, and unlike a normal close, a reset leaves no TIME_WAIT socket on the proxy, so scanners cannot pile those up. The proxy never answers a UDP datagram on its
   own either, so it cannot be used for reflection or amplification.
 - **Slow clients:** a TCP client gets 10 s and 64 reads to deliver its first bytes. At most 4096 connections per CPU
-  may be in that phase at once (`max-handshakes` sets the total; each buffers up to 32 KB, so the default
-  bounds that memory to 128 MB per CPU, and the startup log prints the bound in effect). Beyond that the oldest is
-  reset. Real clients finish in milliseconds, so under a slowloris flood the oldest are the attacker's and real
-  clients keep getting through. Clients that connect and send nothing are held by the kernel (`TCP_DEFER_ACCEPT`),
-  not the proxy. SYN floods are the kernel's job (syncookies).
+  may be in that phase at once (`max-handshakes` sets the total; each buffers up to 16 KB, so the default
+  bounds that memory to 64 MB per CPU, and the startup log prints the bound in effect). Beyond that the oldest is
+  reset, whatever its source address. Real clients finish in milliseconds, so under a slowloris flood the oldest
+  are the attacker's and real clients keep getting through. Clients that connect and send nothing are held by the
+  kernel (`TCP_DEFER_ACCEPT`), not the proxy. SYN floods are the kernel's job (syncookies).
+  - There is no per-IP limit, on purpose. Thousands of real users can share one IPv4 address (mobile carriers,
+    CGNAT, offices), while an attacker spreads over many addresses (a botnet, or an IPv6 /64).
+  - The handshake phase lasts until the backend accepts. If a backend is slow to accept while a flood is underway,
+    real connections waiting on it are among the oldest and can be reset. Keep backends quick to accept, or raise
+    `max-handshakes`.
 - **Spoofed QUIC:** Initial keys are public, so a spoofed source can open a flow. A new flow therefore stays
   unconfirmed until the client sends a packet addressed to the connection ID the backend chose, which only a
   client that really receives the backend's replies knows. Unconfirmed flows live 10 s. Each worker keeps at
@@ -204,9 +212,11 @@ keep it. A peer that vanishes is detected by TCP keepalive after about 7 minutes
   connections or the timers of its worker.
 - **Memory:** every queue is bounded, including what an unfinished QUIC handshake may buffer (16 KB, 256 CRYPTO
   fragments). Timer queues drop entries of finished flows once they exceed twice the number that can be live.
-- **Ambiguous HTTP is refused**, not guessed at, because a backend could read it differently than the proxy
-  does: a second `Host` header, whitespace before a header colon, folded header lines, an invalid host, or a
-  request line naming another host than `Host`.
+- **Plain HTTP is routed at the `Host` line**, usually the first header, so large header blocks (big cookies)
+  are neither waited for nor scanned. Up to that line, anything a backend could read differently than the proxy
+  is refused, not guessed at: whitespace before a header colon, folded header lines (including a folded `Host`
+  value), an invalid host, or a request line naming another host than `Host`. Headers after `Host`, and later
+  requests on the same connection, are the backend's to judge: hostroute routes connections, not requests.
 
 hostroute routes by the name the client asks for; it does not authenticate or authorize anyone. Put an
 internal service in the mapping file only if its backend does its own access control.
@@ -257,6 +267,57 @@ Setup, reproducible with `tests/bench/run.sh` (`PROXY_CORES`, `ROUNDS`, `DURATIO
 - **Method:** 15 s per test, 3 rounds alternating between targets, median reported.
 - **Caveat:** the laptop ran a desktop session and other work during the runs, so treat differences under ~10% as
   noise.
+
+## Status
+
+`sudo hostroute status` shows what the running proxy is doing now, and its counters since it started:
+
+```
+hostroute 0.2.0, up 3d 4h, 12 workers
+mappings: /etc/hostroute/mappings, 12 names, loaded 2h 13m ago (no failed reloads)
+limits: 49152 handshaking connections (4096 per worker, at most 768 MB of buffers), handshake timeout 10s, ...
+
+Now
+  TCP connections   1234 relaying, 12 handshaking
+  QUIC flows        56 (50 confirmed, 4 unconfirmed, 2 handshaking)
+  descriptors       2560 of 523260 in use (0.5%), pipes 40 busy, 64 pooled
+
+Since start                      HTTP        TLS       QUIC
+  connections                   12.3k     618.2k      45.1k
+  relayed                       12.1k     615.0k      44.8k
+  not relayed                     203       3204        301
+  relayed TCP connections ended: 627.1k closed, 312 reset; 1021 clients left before naming a host
+  QUIC flows confirmed: 44.6k
+
+Refused TCP connections, since start
+  no mapping for the name                                              2981
+  backend refused the connection                                        223
+
+Dropped QUIC flows, since start
+  no mapping for the name                                               298
+  ClientHello never completed                                             3
+
+Backends (totals since start; OPEN is now)
+  BACKEND                        OPEN    CONNS    FLOWS TO BACKEND  TO CLIENT CONNECT AVG/MAX  FAILED  NAMES
+  10.0.50.2:443                   912   501.2k   40.3k     1.2 GB    45.3 GB  0.10ms/6.51ms       0  example.com, www.example.com
+  10.0.50.3:8443                   41    12.0k       0   812.4 MB     2.1 GB  0.07ms/1.20ms     223  api.example.com
+
+Backend connect failures, since start
+  10.0.50.3:8443               223 refused
+```
+
+- **Now** is the state at this moment.
+- **Since start** counts everything since the proxy started. Nothing is kept across restarts, and nothing is
+  written anywhere: the numbers are gathered from the workers only when you ask.
+- **Refusals and drops** are listed by reason, so a wave of unknown names, a slowloris flood or a failing backend
+  shows up by name.
+- **Per backend** (one row per address, with the names mapped to it): open connections and flows, totals, traffic
+  each way, how long the backend took to accept (average and slowest), and connect failures by kind.
+- **Per request numbers** (status codes, URLs, response times) are not available: hostroute never reads past the
+  first request, and the rest is inside TLS. Those belong to the backends' own logs.
+
+The proxy answers on a Unix socket, `/run/hostroute/status.sock` (the `status-socket` setting), that only root
+and the proxy's own user may use; the proxy checks the caller too. There is no network listener.
 
 ## Certificate check
 

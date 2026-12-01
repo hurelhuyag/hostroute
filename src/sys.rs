@@ -230,6 +230,15 @@ pub fn local_port(fd: RawFd) -> io::Result<u16> {
     from_sockaddr(&ss).map(|a| a.port()).ok_or_else(|| io::Error::from_raw_os_error(libc::EAFNOSUPPORT))
 }
 
+/// The user id of the process at the other end of a Unix socket (SO_PEERCRED).
+pub fn peer_uid(fd: RawFd) -> io::Result<u32> {
+    let mut cred: libc::ucred = unsafe { zeroed() };
+    let mut len = size_of::<libc::ucred>() as socklen_t;
+    let ptr = &mut cred as *mut libc::ucred as *mut c_void;
+    cvt(unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, ptr, &mut len) })?;
+    Ok(cred.uid)
+}
+
 pub fn accept(fd: RawFd) -> io::Result<Option<(Fd, SocketAddr)>> {
     let mut ss: libc::sockaddr_storage = unsafe { zeroed() };
     let mut len = size_of::<libc::sockaddr_storage>() as socklen_t;

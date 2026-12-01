@@ -7,10 +7,12 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use crate::mapping::{self, Proto};
 use crate::slab::Slab;
+use crate::status::{self, Gauges, Snapshot, Stats};
 use crate::sys::{self, Epoll, Fd};
 use crate::tcp::{Conn, PipePool};
 use crate::udp::Flow;
@@ -120,6 +122,10 @@ pub struct Worker {
     pub accept_retry: bool,
     pub draining: bool,
     pub last_warning: Option<Instant>,
+    /// Counters since start, for `hostroute status`; this worker's alone, never shared.
+    pub stats: Stats,
+    status_tx: Sender<Snapshot>,
+    status_seen: u64,
 }
 
 /// epoll token: generation in the high half, slot index and side (0 = client, 1 = backend) in the low half.
@@ -128,7 +134,14 @@ pub fn token(idx: usize, generation: u32, side: u64) -> u64 {
 }
 
 impl Worker {
-    pub fn new(tcp: Vec<(Fd, Proto)>, udp: Vec<Fd>, wake: Fd, fd_budget: usize, limits: Limits) -> io::Result<Worker> {
+    pub fn new(
+        tcp: Vec<(Fd, Proto)>,
+        udp: Vec<Fd>,
+        wake: Fd,
+        fd_budget: usize,
+        limits: Limits,
+        status_tx: Sender<Snapshot>,
+    ) -> io::Result<Worker> {
         let mut w = Worker {
             ep: Epoll::new()?,
             slab: Slab::new(),
@@ -154,6 +167,9 @@ impl Worker {
             accept_retry: false,
             draining: false,
             last_warning: None,
+            stats: Stats::default(),
+            status_tx,
+            status_seen: status::REQUEST.load(Ordering::Acquire),
         };
         let listener =
             |fd: Fd, proto| -> io::Result<Listener> { Ok(Listener { port: sys::local_port(fd.raw())?, fd, proto }) };
@@ -191,6 +207,11 @@ impl Worker {
             };
             let n = self.ep.wait(&mut events, timeout);
             self.now = Instant::now();
+            let request = status::REQUEST.load(Ordering::Acquire);
+            if request != self.status_seen {
+                self.status_seen = request;
+                let _ = self.status_tx.send(self.snapshot(request));
+            }
             let generation = LIMITS_GENERATION.load(Ordering::Acquire);
             if generation != self.limits_generation {
                 self.limits_generation = generation;
@@ -308,6 +329,26 @@ impl Worker {
             self.idle_timers.pop();
             self.udp_idle_timeout(idx, generation);
         }
+    }
+
+    /// Counters since start plus what is open now, for status request `request`.
+    fn snapshot(&self, request: u64) -> Snapshot {
+        let mut stats = self.stats.clone();
+        self.tcp_snapshot(&mut stats);
+        self.udp_snapshot(&mut stats);
+        let quic = (self.active - self.tcp_conns) as u64;
+        let gauges = Gauges {
+            handshaking: self.handshaking as u64,
+            relaying: (self.tcp_conns - self.handshaking) as u64,
+            quic_handshaking: self.pending_flows as u64,
+            quic_unconfirmed: self.unconfirmed_flows as u64,
+            quic_confirmed: quic - self.pending_flows as u64 - self.unconfirmed_flows as u64,
+            fds: self.fds_in_use() as u64,
+            fd_budget: self.fd_budget as u64,
+            pipes_busy: self.pipes_busy() as u64,
+            pipes_pooled: self.pipes_pooled() as u64,
+        };
+        Snapshot { request, stats, gauges }
     }
 
     /// File descriptors held now: listeners, epoll and eventfd, connections, flows, pipes.

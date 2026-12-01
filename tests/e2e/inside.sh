@@ -132,6 +132,29 @@ sleep 0.5
 check "deleted file keeps the current routes" "peer=198.51.100.2 backend=10.10.0.6:8443" in_client $CURL https://www.example.test/
 cp /tmp/sni/mappings.saved "$MAP"
 
+# hostroute status: the running proxy's report, reflecting what the tests above did.
+STATUS=$($BIN status -c "$CONF" 2>&1)
+echo "$STATUS" | sed 's/^/    | /'
+has() { grep -qE -- "$1" <<< "$STATUS" && pass "status: $2" || fail "status: $2: no line matching /$1/"; }
+has '^hostroute .*, up .*, [0-9]+ workers$' "header"
+has '^  relayed +[1-9][0-9.k]* +[1-9][0-9.k]* +[1-9]' "relayed HTTP, TLS and QUIC connections counted"
+has '^  no mapping for the name +[1-9]' "unknown-name refusals counted"
+has '^  QUIC flows confirmed: [1-9]' "confirmed QUIC flows counted"
+has '^  10\.10\.0\.5:443 .* [0-9.]+ (MB|GB) .*example\.test' "per-backend traffic with its names (200 MB upload)"
+has '^  10\.10\.0\.6:8443 ' "every mapped backend listed"
+as_user() { setpriv --reuid=1000 --regid=1000 --clear-groups "$@"; }
+check "status refused to other users (socket directory)" "hostroute: /tmp/sni/run/status.sock: permission denied (run as root)" \
+    as_user $BIN status -c "$CONF"
+chmod 0755 /tmp/sni/run
+chmod 0666 /tmp/sni/run/status.sock
+check "status refused to other users (proxy checks the caller)" "hostroute: permission denied (run as root)" \
+    as_user $BIN status -c "$CONF"
+chmod 0600 /tmp/sni/run/status.sock
+chmod 0700 /tmp/sni/run
+printf 'mappings = %s\nstatus-socket = /tmp/sni/none.sock\n' "$MAP" > /tmp/sni/other.conf
+check "status when the proxy is not running" "hostroute: hostroute is not running (no status socket at /tmp/sni/none.sock)" \
+    $BIN status -c /tmp/sni/other.conf
+
 # Graceful stop: open connections finish, new ones are refused, process exits.
 in_client $CURL --limit-rate 4M -o /tmp/sni/slow https://www.example.test/big?n=12000000 &
 SLOW=$!

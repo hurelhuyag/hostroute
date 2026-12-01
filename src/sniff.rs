@@ -2,8 +2,10 @@
 
 use crate::mapping::{Proto, valid_name};
 
-/// Upper bound on bytes buffered before routing (a post-quantum ClientHello is ~2 KB).
-pub const MAX: usize = 32 * 1024;
+/// Upper bound on bytes buffered before routing: a ceiling, not an allocation (a connection holds only what
+/// arrived). Real first flights are far smaller: a post-quantum ClientHello is ~2 KB, and HTTP routes at the Host
+/// line, usually the first header.
+pub const MAX: usize = 16 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Sniff {
@@ -109,10 +111,13 @@ fn hostname(raw: &[u8]) -> Option<String> {
     valid_name(s).then(|| s.to_ascii_lowercase())
 }
 
-/// Routes plain HTTP/1.x by the request's host, strictly (RFC 9112): the whole header block must be present, and
-/// anything a backend could read differently than the proxy does is refused rather than guessed at: a second Host
-/// header, whitespace before a header's colon, folded header lines, an invalid host, or a request line naming
-/// another host than the Host header.
+/// Routes plain HTTP/1.x by the request's host, decided at the first Host line: headers after it are not read, so
+/// a large header block (big cookies) neither delays the backend connect nor costs scanning. Up to that line the
+/// parse is strict (RFC 9112), refusing what a backend could read differently than the proxy: whitespace before a
+/// header's colon, folded header lines, an invalid host, or a request line naming another host than Host.
+/// (A duplicate Host further down goes unseen, as does any later request on the connection: hostroute routes
+/// connections, and only the backend can enforce which hosts it serves on them.) Without a Host line the whole
+/// header block is read, since only its end shows there is none.
 fn http(buf: &[u8]) -> Sniff {
     let start = buf.iter().position(|&b| b != b'\r' && b != b'\n').unwrap_or(buf.len());
     let mut rest = &buf[start..];
@@ -122,7 +127,6 @@ fn http(buf: &[u8]) -> Sniff {
         _ => {}
     }
     let mut target_host = None;
-    let mut host = None;
     let mut request_line = true;
     loop {
         let Some(nl) = rest.iter().position(|&b| b == b'\n') else { return Sniff::Incomplete };
@@ -157,18 +161,21 @@ fn http(buf: &[u8]) -> Sniff {
             return Sniff::Invalid;
         }
         if name.eq_ignore_ascii_case(b"host") {
-            if host.is_some() {
-                return Sniff::Invalid;
+            // The next line's first byte must be in: a space or tab there would continue this Host value (obsolete
+            // folding), and a backend that unfolds would then see another host than the one routed by.
+            match rest.first() {
+                None => return Sniff::Incomplete,
+                Some(b' ' | b'\t') => return Sniff::Invalid,
+                _ => {}
             }
-            let Some(h) = host_header(line[colon + 1..].trim_ascii()) else { return Sniff::Invalid };
-            host = Some(h);
+            let Some(host) = host_header(line[colon + 1..].trim_ascii()) else { return Sniff::Invalid };
+            return match target_host {
+                Some(t) if t != host => Sniff::Invalid,
+                _ => Sniff::Found(Proto::Http, Some(host)),
+            };
         }
     }
-    match (host, target_host) {
-        (Some(h), Some(t)) if h != t => Sniff::Invalid,
-        (Some(h), _) | (None, Some(h)) => Sniff::Found(Proto::Http, Some(h)),
-        (None, None) => Sniff::Found(Proto::Http, None),
-    }
+    Sniff::Found(Proto::Http, target_host)
 }
 
 /// The host a request line names itself: `CONNECT host:port`, or the authority of an absolute-form target
@@ -363,9 +370,7 @@ pub mod tests {
 
     #[test]
     fn http_ambiguity_is_refused() {
-        let refused: [&[u8]; 14] = [
-            b"GET / HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: a.test\r\nhOsT: a.test\r\n\r\n",
+        let refused: [&[u8]; 12] = [
             b"GET / HTTP/1.1\r\nHost : a.test\r\n\r\n",
             b"GET / HTTP/1.1\r\nHost: a.test\r\n b.test\r\n\r\n",
             b"GET / HTTP/1.1\r\nHost: evil@a.test\r\n\r\n",
@@ -382,8 +387,28 @@ pub mod tests {
         for req in refused {
             assert_eq!(detect(Proto::Http, req), Sniff::Invalid, "{}", String::from_utf8_lossy(req));
         }
-        // Routing waits for the end of the header block, so a later duplicate cannot slip past.
+    }
+
+    #[test]
+    fn http_routes_at_the_host_line() {
+        // The rest of the header block may still be in flight: routing does not wait for it.
+        assert_eq!(detect(Proto::Http, b"GET / HTTP/1.1\r\nHost: a.test\r\nCookie: aaaa"), found_http("a.test"));
+        let mut big = b"GET / HTTP/1.1\r\nHost: a.test\r\n".to_vec();
+        big.extend(b"Cookie: ".iter().chain([b'x'; 8000].iter()));
+        assert_eq!(detect(Proto::Http, &big), found_http("a.test"));
+        // Lines after Host are not read, so a later duplicate goes unseen (see `http`).
+        assert_eq!(
+            detect(Proto::Http, b"GET / HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\n\r\n"),
+            found_http("a.test")
+        );
+        // The Host line routes once the next line has begun and is not a continuation of it.
         assert_eq!(detect(Proto::Http, b"GET / HTTP/1.1\r\nHost: a.test\r\n"), Sniff::Incomplete);
+        assert_eq!(detect(Proto::Http, b"GET / HTTP/1.1\r\nHost: a.test\r\n\t.b.test\r\n"), Sniff::Invalid);
+        // Lines before it still are, strictly.
+        assert_eq!(detect(Proto::Http, b"GET / HTTP/1.1\r\nX : y\r\nHost: a.test\r\n"), Sniff::Invalid);
+        // Without Host, only the end of the header block settles it.
+        assert_eq!(detect(Proto::Http, b"GET / HTTP/1.0\r\nAccept: */*\r\n"), Sniff::Incomplete);
+        assert_eq!(detect(Proto::Http, b"GET / HTTP/1.0\r\nAccept: */*\r\n\r\n"), Sniff::Found(Proto::Http, None));
     }
 
     #[test]
