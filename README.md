@@ -33,8 +33,8 @@ I kept asking why nothing simply did this one thing, so I wrote it.
 
 ## Mapping file
 
-`/etc/hostroute/mappings` (the `mappings` setting of the [config file](#running); the CLI edits whichever file
-that names, or the one given with `-f FILE`), one backend per line:
+`/etc/hostroute/mappings` (the `mappings` setting of the [config file](#running); the CLI edits the file the
+running proxy reads, or the one given with `-f FILE`), one backend per line:
 
 ```
 # DOMAIN[,DOMAIN...]                  IP           [HTTP_PORT TLS_PORT]
@@ -111,9 +111,14 @@ file it runs on the defaults. The package ships a commented copy that lists them
 #status-socket = /run/hostroute/status.sock
 ```
 
-Keep the settings in that file, at that path: the service, the scheduled certificate check and every `hostroute`
-command read it from there, so they always agree on the mapping file. (`-c FILE` points a single command at another
-file, for manual runs and tests; a service started that way would be checked and edited through a different file.)
+Keep the settings in that file: the service, the scheduled certificate check and every `hostroute` command read it
+from there. To keep them elsewhere, set `HOSTROUTE_CONFIG=/path/to/hostroute.conf` in `/etc/default/hostroute`: both
+systemd units read that file, and every command takes the variable from its environment. (`-c FILE` points a single
+command at another file, for manual runs and tests.)
+
+Changing `mappings` takes effect on restart; until then the CLI keeps to the file the running proxy reads (it asks
+the proxy over its status socket, as root): `ls` and `check` use that file and say so, and `add` and `remove`
+refuse rather than edit a file that routes nothing yet.
 
 - **Listeners:** each TCP port accepts only its own protocol. TLS sent to an `http` port, or plain HTTP to a `tls`
   port, is refused like malformed input. Setting any listener replaces all three defaults, so list every one you
@@ -421,8 +426,8 @@ and the proxy's own user may use; the proxy checks the caller too. There is no n
 
 ## Certificate check
 
-`hostroute check` connects to every mapped name's backend the way a browser does (the name as SNI), reads the
-certificate it presents, and reports the configurations that let browsers send one backend's requests to another
+`hostroute check` connects to every mapped name's backend the way a browser does (the name as SNI), and to the `*`
+fallback's with a name no mapping takes, reads the certificate each presents, and reports the configurations that let browsers send one backend's requests to another
 (see connection reuse under [Limits](#limits)):
 
 ```
@@ -442,7 +447,9 @@ It only reports, never blocks: a backend that is down or renewing its certificat
 A backend that refuses TLS connections is noted as having no TLS server, not a failure: browsers cannot reuse a
 connection there either, so HTTP-only tenants check clean. Exit status: 0 nothing found, 1 an unsupported config,
 2 an incomplete check (some names could not be checked, or the check could not run). It checks the mapping file
-the proxy uses (the `mappings` setting of the config file).
+the proxy uses. It reads certificates over TCP (TLS); a backend that serves QUIC with another certificate than over
+TCP, or QUIC only, is not checked there (browsers reach HTTP/3 through a TCP connection or DNS first, and backends
+normally present one certificate on both).
 
 The packaged `hostroute-check.timer` runs it a minute after the service starts and then hourly, as an unprivileged
 sandboxed job; read it with `journalctl -u hostroute-check`. Status 1 or 2 leaves `hostroute-check.service`

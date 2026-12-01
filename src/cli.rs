@@ -5,7 +5,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -210,6 +211,7 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     let mut file =
         OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
     let result = (|| {
+        keep_access(&file, path)?;
         let mode = fs::metadata(path).map_or(0o644, |m| m.permissions().mode() & 0o7777);
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.write_all(text.as_bytes())?;
@@ -226,9 +228,51 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Gives the new file the original's owner, group and access ACL, so a daemon that reads it through its group or an
+/// ACL keeps reading it after an edit (copying only the permission bits would not).
+fn keep_access(file: &File, original: &Path) -> io::Result<()> {
+    let Ok(m) = fs::metadata(original) else { return Ok(()) };
+    if unsafe { libc::fchown(file.as_raw_fd(), m.uid(), m.gid()) } != 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(e.kind(), format!("cannot keep the file's owner and group ({e}); edit it as root")));
+    }
+    let name = c"system.posix_acl_access";
+    let mut path = original.as_os_str().as_bytes().to_vec();
+    path.push(0);
+    let mut acl = vec![0u8; 64 * 1024];
+    let n = unsafe { libc::getxattr(path.as_ptr().cast(), name.as_ptr(), acl.as_mut_ptr().cast(), acl.len()) };
+    if n < 0 {
+        let e = io::Error::last_os_error();
+        // No ACL, or a filesystem without them: nothing to keep.
+        return match e.raw_os_error() {
+            Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(()),
+            _ => Err(e),
+        };
+    }
+    if unsafe { libc::fsetxattr(file.as_raw_fd(), name.as_ptr(), acl.as_ptr().cast(), n as usize, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edits_keep_owner_and_group() {
+        let path = temp_file("owner", "example.com 10.0.0.1\n");
+        // As root, give the file another owner and group, as a deployment with a dedicated group would.
+        let (uid, gid) =
+            if unsafe { libc::geteuid() } == 0 { (4242, 4343) } else { unsafe { (libc::geteuid(), libc::getegid()) } };
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::chown(c.as_ptr(), uid, gid) }, 0);
+        add(&path, &args("b.example.com 10.0.0.2")).unwrap();
+        let m = fs::metadata(&path).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("b.example.com"));
+        assert_eq!((m.uid(), m.gid()), (uid, gid), "owner and group kept across the edit");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
 
     fn temp_file(test: &str, content: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("hostroute-test-{}-{test}", std::process::id()));

@@ -185,6 +185,11 @@ impl Table {
         })
     }
 
+    /// Where the `*` fallback sends names no other mapping takes.
+    pub fn fallback(&self, proto: Proto) -> Option<SocketAddr> {
+        self.fallback.map(|t| t.addr(proto))
+    }
+
     /// Every mapped name and where it goes: exact names as they are, wildcards as `*.suffix`, without `*`.
     pub fn names(&self, proto: Proto) -> Vec<(String, SocketAddr)> {
         let exact = self.exact.iter().map(|(n, t)| (n.clone(), t.addr(proto)));

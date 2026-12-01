@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -52,8 +52,9 @@ usage:
   hostroute check  [-c CONFIG | -f FILE]
   hostroute status [-c CONFIG]
 
-FILE is the mapping file the proxy uses: the `mappings` setting of CONFIG (default /etc/hostroute/hostroute.conf),
-or /etc/hostroute/mappings without one. It holds one backend per line:
+CONFIG defaults to $HOSTROUTE_CONFIG, else /etc/hostroute/hostroute.conf (the systemd units read HOSTROUTE_CONFIG
+from /etc/default/hostroute). FILE is the mapping file the running proxy reads (asked over its status socket), else
+the `mappings` setting of CONFIG, else /etc/hostroute/mappings. It holds one backend per line:
   example.com,www.example.com   10.0.50.2
   api.example.com               10.0.50.3 8080 8443
 Ports are the backend's plain HTTP and TLS ports, 80 and 443 when omitted; QUIC uses the TLS port.
@@ -88,6 +89,11 @@ fn main() {
         Some(PathBuf::from(value))
     };
     let (mappings, config) = (take("-f"), take("-c"));
+    // One config path for every command and both systemd units (they read it from /etc/default/hostroute).
+    let config = config.or_else(|| match mappings {
+        None => std::env::var_os("HOSTROUTE_CONFIG").filter(|v| !v.is_empty()).map(PathBuf::from),
+        Some(_) => None,
+    });
     let Some((command, rest)) = args.split_first() else { usage_error("missing command") };
     if matches!(command.as_str(), "run" | "status") && mappings.is_some() {
         usage_error(
@@ -98,18 +104,18 @@ fn main() {
         usage_error("give -c CONFIG or -f FILE, not both");
     }
     // The mapping file the proxy uses, unless named: edits and checks must never go to another one.
-    let file = || match &mappings {
+    let file = |editing: bool| match &mappings {
         Some(file) => Ok(file.clone()),
-        None => mappings_path(config.as_deref()),
+        None => live_mapping_file(config.as_deref(), editing),
     };
     let result = match command.as_str() {
         "run" if rest.is_empty() => run(config),
         "status" if rest.is_empty() => status_command(config.as_deref()),
-        "add" if rest.len() >= 2 => file().and_then(|f| cli::add(&f, rest)),
-        "remove" if !rest.is_empty() => file().and_then(|f| cli::remove(&f, rest)),
-        "ls" if rest.is_empty() => file().and_then(|f| cli::list(&f)),
+        "add" if rest.len() >= 2 => file(true).and_then(|f| cli::add(&f, rest)),
+        "remove" if !rest.is_empty() => file(true).and_then(|f| cli::remove(&f, rest)),
+        "ls" if rest.is_empty() => file(false).and_then(|f| cli::list(&f)),
         "check" if rest.is_empty() => {
-            let (summary, status) = match file() {
+            let (summary, status) = match file(false) {
                 Ok(f) => certcheck::run(&f),
                 Err(e) => (e, certcheck::INCOMPLETE),
             };
@@ -148,6 +154,45 @@ fn mappings_path(config_path: Option<&Path>) -> Result<PathBuf, String> {
     }
 }
 
+/// The mapping file to work on: the one the running proxy reads, if it can be asked (over its status socket: root
+/// only); otherwise the one the config names. A config naming another file than the running proxy reads (changed,
+/// not yet restarted) makes edits refuse, rather than change a file that routes nothing; reads go to the live one.
+fn live_mapping_file(config_path: Option<&Path>, editing: bool) -> Result<PathBuf, String> {
+    let configured = mappings_path(config_path)?;
+    let Some(live) = status_command(config_path).ok().as_deref().and_then(live_mappings_path) else {
+        return Ok(configured);
+    };
+    if live == configured {
+        Ok(configured)
+    } else if editing {
+        Err(format!(
+            "the running proxy reads {}, but the config now names {} (which takes effect on restart): restart \
+             hostroute first, or name the file with -f",
+            live.display(),
+            configured.display()
+        ))
+    } else {
+        log!(
+            "{}: the file the running proxy reads (the config names {}, on restart)",
+            live.display(),
+            configured.display()
+        );
+        Ok(live)
+    }
+}
+
+/// The mapping file a status report names (`mappings: PATH, N names, loaded ...`).
+fn live_mappings_path(report: &str) -> Option<PathBuf> {
+    let line = report.lines().find_map(|l| l.strip_prefix("mappings: "))?;
+    // The path itself may hold ", ": it ends before the ", N names" that follows it.
+    let end = line.match_indices(", ").map(|(i, _)| i).find(|&i| {
+        let after = &line[i + 2..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && after[digits..].starts_with(" names")
+    })?;
+    Some(PathBuf::from(&line[..end]))
+}
+
 /// `hostroute status`: asks the running proxy, over its status socket, for its report.
 fn status_command(config_path: Option<&Path>) -> Result<String, String> {
     let path = config_path.map_or_else(|| PathBuf::from(config::DEFAULT_PATH), Path::to_path_buf);
@@ -172,20 +217,27 @@ fn status_command(config_path: Option<&Path>) -> Result<String, String> {
     }
 }
 
-/// The socket `hostroute status` connects to: owner-only, replacing a stale one left by an earlier run.
-fn open_status_socket(path: &Path) -> io::Result<UnixListener> {
+/// The socket `hostroute status` connects to: owner-only, replacing a stale one left by an earlier run, never a
+/// live one (another instance's). Returns it with its identity (device, inode), so that only this socket is ever
+/// removed on exit.
+fn open_status_socket(path: &Path) -> io::Result<(UnixListener, (u64, u64))> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     }
     match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path)?,
+        Ok(m) if m.file_type().is_socket() => match UnixStream::connect(path) {
+            Ok(_) => return Err(io::Error::new(ErrorKind::AddrInUse, "another hostroute is listening on it")),
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => std::fs::remove_file(path)?, // stale
+            Err(e) => return Err(e),
+        },
         Ok(_) => return Err(io::Error::new(ErrorKind::AlreadyExists, "exists and is not a socket")),
         Err(_) => {}
     }
     let listener = UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
-    Ok(listener)
+    let m = std::fs::symlink_metadata(path)?;
+    Ok((listener, (m.dev(), m.ino())))
 }
 
 /// Reads and parses the settings file. `Ok(None)`: the file does not exist.
@@ -269,11 +321,13 @@ fn run(config_path: Option<PathBuf>) -> Result<String, String> {
         .collect();
     log!("listening on {} with {} workers, {fd_budget} file descriptors each", addrs.join(", "), workers.len());
     log!("limits: {}", config::describe(&limits, workers.len()));
-    let status = open_status_socket(&config.status_socket)
-        .inspect_err(|e| {
-            log!("status socket {}: {e}; `hostroute status` will not work", config.status_socket.display())
-        })
-        .ok();
+    let (status, status_id) = match open_status_socket(&config.status_socket) {
+        Ok((listener, id)) => (Some(listener), Some(id)),
+        Err(e) => {
+            log!("status socket {}: {e}; `hostroute status` will not work", config.status_socket.display());
+            (None, None)
+        }
+    };
 
     let now = Instant::now();
     let mut state = Control {
@@ -288,6 +342,7 @@ fn run(config_path: Option<PathBuf>) -> Result<String, String> {
         mappings_loaded: now,
         reload_failures: 0,
         status,
+        status_id,
         status_rx,
     };
     state.run(signals.raw(), workers);
@@ -312,6 +367,8 @@ struct Control<'a> {
     /// Reloads of either file that failed and left the previous version in effect.
     reload_failures: u64,
     status: Option<UnixListener>,
+    /// The status socket's (device, inode): what is removed on exit, if the path still names it.
+    status_id: Option<(u64, u64)>,
     status_rx: Receiver<Snapshot>,
 }
 
@@ -379,9 +436,11 @@ impl Control<'_> {
         }
     }
 
-    /// Answers every waiting `hostroute status` request. Only root and the proxy's own user get the report.
+    /// Answers one waiting `hostroute status` request; the loop's next pass takes the next, after signals and file
+    /// changes, so a queue of requests or a slow reader never holds up reloads or a stop for more than one answer.
+    /// Only root and the proxy's own user get the report.
     fn answer_status(&mut self, workers: &[JoinHandle<Vec<sys::Fd>>], draining: bool) {
-        loop {
+        {
             let Some(Ok((mut stream, _))) = self.status.as_ref().map(UnixListener::accept) else { return };
             let _ = stream.set_nonblocking(false);
             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -439,9 +498,13 @@ impl Control<'_> {
         status::render(&info, &stats, &gauges)
     }
 
+    /// Removes the status socket, unless its path now names another one (another instance's, bound since).
     fn remove_status_socket(&self) {
-        if self.status.is_some() {
-            let _ = std::fs::remove_file(&self.config.status_socket);
+        let path = &self.config.status_socket;
+        if let (Some(id), Ok(m)) = (self.status_id, std::fs::symlink_metadata(path))
+            && (m.dev(), m.ino()) == id
+        {
+            let _ = std::fs::remove_file(path);
         }
     }
 
@@ -503,5 +566,31 @@ impl Control<'_> {
         self.limits = limits;
         log!("reloaded settings: {}", config::describe(&limits, self.workers));
         self.config_text = text;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_live_mapping_path_from_a_status_report() {
+        let report = "hostroute 1.2.3, up 5m\nmappings: /etc/host route, v2/mappings, 12 names, loaded 3m ago (no failed reloads)\n";
+        assert_eq!(live_mappings_path(report), Some(PathBuf::from("/etc/host route, v2/mappings")));
+        assert_eq!(live_mappings_path("no such line\n"), None);
+    }
+
+    #[test]
+    fn a_live_status_socket_is_never_taken_over() {
+        let dir = std::env::temp_dir().join(format!("hostroute-test-{}-socket", std::process::id()));
+        let path = dir.join("status.sock");
+        let (live, _) = open_status_socket(&path).unwrap();
+        let e = open_status_socket(&path).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::AddrInUse, "{e}");
+        drop(live); // the file stays behind, as after a crash: stale, so it is replaced
+        let (_, id) = open_status_socket(&path).unwrap();
+        let m = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!((m.dev(), m.ino()), id);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

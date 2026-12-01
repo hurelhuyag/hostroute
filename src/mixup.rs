@@ -533,6 +533,32 @@ fn reused_client_port_within_one_batch_never_crosses_tenants() {
 /// Until a client proves its address, a backend that sends more than three times what it received (as a server
 /// ignoring anti-amplification would, answering a spoofed Initial) gets only that much through: the proxy's address
 /// cannot be used as a reflector. Once the client is confirmed, nothing is held back.
+/// An Initial that would replace a quiet flow (a new connection from the same address) replaces it only if it is
+/// valid: a forged one, which anyone can send from a spoofed address, must not cut a working connection.
+#[test]
+fn forged_initial_never_cuts_a_quiet_flow() {
+    let proxy = start(1, false, true);
+    let mut rng = Rng(0xf0_7ed);
+    let sock = UdpSocket::bind("[::1]:0").unwrap();
+    sock.connect(proxy.udp).unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
+    let (tag, what) = (tag(2, "quic"), "quiet flow");
+    let hello = client_hello_msg(Some("q.tenant2.test"), 100);
+    let mut sent = Vec::new();
+    let reply = exchange(&sock, &initial_datagram(V1, &rng.bytes(8), 0, 0, &hello), &tag, &mut sent, what);
+    let cid = reply[7..QUIC_HEADER].to_vec();
+    let short = |seq: u8| [vec![0x40], cid.clone(), vec![seq; 40]].concat();
+    exchange(&sock, &short(1), &tag, &mut sent, what); // confirms the flow
+    thread::sleep(UDP_REUSE_QUIET + Duration::from_millis(300));
+    // An Initial for another connection ID whose protection does not verify.
+    let mut forged = initial_datagram(V1, &rng.bytes(8), 0, 0, &client_hello_msg(Some("q.tenant3.test"), 100));
+    let last = forged.len() - 1;
+    forged[last] ^= 1;
+    sock.send(&forged).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    exchange(&sock, &short(2), &tag, &mut sent, "the quiet flow after a forged Initial");
+}
+
 #[test]
 fn unconfirmed_flows_get_at_most_three_times_what_they_sent() {
     let proxy = start(1, false, true);

@@ -6,6 +6,8 @@ After=hostroute.service
 [Service]
 # Reports each problem as an "unsupported config:" line and exits with status 1, so the unit shows as failed.
 Type=oneshot
+# HOSTROUTE_CONFIG=/path names another config file, for the proxy and its certificate check alike.
+EnvironmentFile=-/etc/default/hostroute
 ExecStart=/usr/bin/hostroute check
 # Reads the mapping file and opens TLS connections to the backends; needs no capabilities at all.
 DynamicUser=yes

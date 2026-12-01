@@ -68,7 +68,11 @@ fn check(path: &Path) -> Result<(String, i32), String> {
         .stderr(Stdio::null())
         .status()
         .map_err(|e| format!("cannot run `openssl` ({e}); it is needed to read the backends' certificates"))?;
-    let probes = probe_all(&table.names(Proto::Tls));
+    // The `*` fallback too: whatever certificate it presents, a browser may reuse that connection for any name it
+    // covers.
+    let mut targets = table.names(Proto::Tls);
+    targets.extend(table.fallback(Proto::Tls).map(|addr| ("*".to_string(), addr)));
+    let probes = probe_all(&targets);
     for p in &probes {
         match &p.cert {
             Err(e) => crate::log!("cannot check {} at {}: {e}", p.name, p.backend),
@@ -110,7 +114,11 @@ fn probe_all(targets: &[(String, SocketAddr)]) -> Vec<Probe> {
         for _ in 0..PARALLEL.min(targets.len()) {
             scope.spawn(|| {
                 while let Some((name, backend)) = targets.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let sni = name.strip_prefix("*.").map_or(name.clone(), |s| format!("{PROBE_LABEL}.{s}"));
+                    let sni = match name.strip_prefix('*') {
+                        Some("") => format!("{PROBE_LABEL}.invalid"), // the fallback: a name no mapping takes
+                        Some(suffix) => format!("{PROBE_LABEL}{suffix}"),
+                        None => name.clone(),
+                    };
                     let probe = Probe { name: name.clone(), backend: *backend, cert: fetch(*backend, &sni) };
                     done.lock().unwrap().push(probe);
                 }
@@ -337,6 +345,23 @@ mod tests {
               also covers b.com → 10.0.50.3:443; x.shop.mn → 10.0.50.4:8443; *.apps.mn → 10.0.50.5:443. Browsers may \
               send those names' requests, cookies included, to 10.0.50.2:443; give it a certificate covering only \
               names mapped to it"]
+        );
+    }
+
+    #[test]
+    fn fallback_certificate_covering_tenants_is_reported() {
+        let table = Table::parse("t1.host.mn 10.0.50.2\n* 10.0.50.9\n").unwrap();
+        let probes = [
+            probe("t1.host.mn", "10.0.50.2:443", &cert("AA", &["t1.host.mn"])),
+            probe("*", "10.0.50.9:443", &cert("FF", &["*.host.mn"])),
+        ];
+        assert_eq!(
+            analyze(&table, &probes),
+            [
+                "unsupported config: the certificate 10.0.50.9:443 presents for * (sha256 FF:00:00:00:00:00:00:00…) also \
+              covers t1.host.mn → 10.0.50.2:443. Browsers may send those names' requests, cookies included, to \
+              10.0.50.9:443; give it a certificate covering only names mapped to it"
+            ]
         );
     }
 

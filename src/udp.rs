@@ -15,7 +15,7 @@
 use std::cmp::Reverse;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::RawFd;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::mapping::Proto;
 use crate::quic::{self, Quic};
@@ -174,17 +174,24 @@ impl Worker {
             // Still sniffing: its own packets all carry its original ID (the client learns no other before the
             // backend answers), so an Initial with another starts afresh, and anything else with another is an
             // earlier connection's, never queued for this one's backend.
-            State::Pending { .. } if quic::is_initial(d) => {
-                self.remove_flow(idx);
-                false
-            }
+            State::Pending { .. } if quic::is_initial(d) => !self.replace_flow(idx, d),
             State::Pending { .. } => true,
             State::Up { .. } if quic::is_initial(d) && self.now.duration_since(f.last) >= UDP_REUSE_QUIET => {
-                self.remove_flow(idx);
-                false
+                !self.replace_flow(idx, d)
             }
             State::Up { .. } => true,
         }
+    }
+
+    /// Removes flow `idx` for the new connection whose Initial `d` is, only if that Initial would start a flow: it
+    /// decrypts and parses, and the proxy still takes new flows (not while draining). Otherwise the old flow stays,
+    /// and a forged or malformed Initial cannot cut it. Returns whether it was removed.
+    fn replace_flow(&mut self, idx: usize, d: &[u8]) -> bool {
+        if self.draining || quic::Initial::default().feed(d) == Quic::Invalid {
+            return false;
+        }
+        self.remove_flow(idx);
+        true
     }
 
     /// Whether a batch can go to the client's flow whole: the flow is confirmed (its connection is settled) and the
@@ -480,6 +487,17 @@ impl Worker {
             self.stats.drop_flow(QuicDrop::Unconfirmed);
             self.remove_flow(idx);
         }
+    }
+
+    /// A reload shortened the idle timeout: every queued idle check is brought forward to the new deadline, so no
+    /// flow outlives the new limit by up to the old one.
+    pub(crate) fn shorten_idle(&mut self, idle: Duration) {
+        let slab = &self.slab;
+        let timers = std::mem::take(&mut self.idle_timers);
+        self.idle_timers = crate::worker::rearmed(timers, idle, |i, g| match slab.get(i, g) {
+            Some(Entry::Udp(f)) => Some(f.last),
+            _ => None,
+        });
     }
 
     pub(crate) fn udp_idle_timeout(&mut self, idx: usize, generation: u32) {

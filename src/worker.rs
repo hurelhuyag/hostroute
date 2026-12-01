@@ -218,6 +218,9 @@ impl Worker {
             if generation != self.limits_generation {
                 self.limits_generation = generation;
                 if let Some(limits) = *LIMITS.read().unwrap() {
+                    if limits.udp_idle_timeout < self.limits.udp_idle_timeout {
+                        self.shorten_idle(limits.udp_idle_timeout);
+                    }
                     self.limits = limits;
                 }
             }
@@ -379,6 +382,17 @@ impl Worker {
     }
 }
 
+/// Idle checks with their deadlines brought forward to `last activity + idle` where that is earlier (a reload
+/// shortened the idle timeout); `last` gives a live flow's last activity, `None` for a flow that is gone (dropped).
+pub fn rearmed(timers: IdleTimers, idle: Duration, last: impl Fn(usize, u32) -> Option<Instant>) -> IdleTimers {
+    timers
+        .into_iter()
+        .filter_map(|Reverse((at, idx, generation))| {
+            last(idx, generation).map(|l| Reverse((at.min(l + idle), idx, generation)))
+        })
+        .collect()
+}
+
 /// The front entry of `timers` if it started at least `timeout` ago.
 fn take_due(timers: &mut Timers, now: Instant, timeout: Duration) -> Option<(usize, u32)> {
     let &(start, idx, generation) = timers.front()?;
@@ -405,6 +419,18 @@ mod tests {
         assert_eq!(take_due(&mut timers, now, short), Some((0, 0)));
         assert_eq!(take_due(&mut timers, now, short), Some((1, 0)));
         assert_eq!(take_due(&mut timers, now, short), None);
+    }
+
+    #[test]
+    fn a_shorter_idle_timeout_reaches_queued_checks() {
+        let t0 = Instant::now();
+        // Flow 0 last active at t0, flow 1 at t0 + 100 s, flow 2 gone; all queued for t0 + 300 s.
+        let timers: IdleTimers = (0..3).map(|i| Reverse((t0 + Duration::from_secs(300), i, 0))).collect();
+        let last = |i: usize, _| [Some(t0), Some(t0 + Duration::from_secs(100)), None][i];
+        let mut rearmed = rearmed(timers, Duration::from_secs(60), last).into_sorted_vec();
+        rearmed.reverse(); // earliest first
+        let due: Vec<_> = rearmed.iter().map(|Reverse((at, i, _))| (*i, at.duration_since(t0).as_secs())).collect();
+        assert_eq!(due, [(0, 60), (1, 160)]);
     }
 
     #[test]

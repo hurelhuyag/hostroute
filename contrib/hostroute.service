@@ -6,6 +6,8 @@ Wants=network-online.target hostroute-check.timer
 [Service]
 # The routing helper changes host nftables and policy routes, so it alone runs as root ("+").
 ExecStartPre=+/usr/libexec/hostroute/hostroute-routing.sh up
+# HOSTROUTE_CONFIG=/path names another config file, for the proxy and its certificate check alike.
+EnvironmentFile=-/etc/default/hostroute
 ExecStart=/usr/bin/hostroute run
 ExecReload=/bin/kill -HUP $MAINPID
 ExecStopPost=+/usr/libexec/hostroute/hostroute-routing.sh down
