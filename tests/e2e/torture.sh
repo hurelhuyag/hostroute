@@ -227,14 +227,16 @@ HOLD=$!
 for _ in $(seq 300); do grep -q held /tmp/sni/idle-small.out && break; sleep 0.1; done
 sleep 1
 sampler_stop
-kill $HOLD 2> /dev/null
+# `in_client ... &` backgrounds a shell; killing that would leave the Python client holding every connection.
+pkill -f /work/tests/bench/idle.py
 wait $HOLD 2> /dev/null
 grep -q held /tmp/sni/idle-small.out && pass "300 connections against a 600-descriptor proxy: excess refused promptly" \
     || fail "connections against a tiny limit hung: $(tail -2 /tmp/sni/idle-small.out)"
 [ "$PEAK_FDS" -lt 600 ] && pass "  stayed under its limit (peak fds $PEAK_FDS)" || fail "  peak fds $PEAK_FDS >= 600"
 grep -q 'file descriptor limit' /tmp/sni/proxy-small.log && pass "  reported the limit" || fail "  no limit warning logged"
 kill -0 $PROXY 2> /dev/null && pass "  survived" || fail "  died: $(tail -3 /tmp/sni/proxy-small.log)"
-sleep 1
+# The load is gone once the proxy has closed its connections; until then it is still at its limit and rightly refuses.
+settled 30 || fail "  connections of the load still open after 30 s: sockets $(sockets) vs $BASE_SOCKETS"
 check "  serves again after the load" "peer=198.51.100.2 backend=10.10.0.5:443" \
     in_client curl -sk --max-time 5 --resolve www.example.test:443:198.51.100.1 https://www.example.test/
 exit $FAILED

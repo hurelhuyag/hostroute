@@ -450,6 +450,61 @@ fn reused_client_port_reaches_the_new_connections_backend() {
     assert!(start.elapsed() < UDP_REUSE_QUIET + Duration::from_secs(3), "{:?}", start.elapsed());
 }
 
+/// The kernel hands the proxy datagrams of one client address in batches (UDP GRO), and one batch can hold the last
+/// packets of a finished connection and the first of a new one from the same reused address. Each datagram must
+/// reach its own connection's backend, in either order: the new connection's Initial never the old backend, and the
+/// old connection's leftovers never the new one.
+#[test]
+fn reused_client_port_within_one_batch_never_crosses_tenants() {
+    let proxy = start(1, false, true);
+    // 0: the old connection's packet, then the new Initial. 1: the reverse. 2: the new ClientHello spans two
+    // Initials; the first shares a batch with an old packet, which must not be queued for the new backend.
+    for case in 0..3u64 {
+        let mut rng = Rng(0x6e0_0b47 + case);
+        let old = quic_case_from(UdpSocket::bind("[::1]:0").unwrap(), proxy.udp, &mut rng, 10 + case as usize, Some(0));
+        // The connection ID the old flow's backend chose: every reply of the test backend names it.
+        let mut hello = vec![0x40];
+        hello.extend(b"one more packet of the old connection");
+        let old_cid = exchange(&old, &hello, &tag(0, "quic"), &mut Vec::new(), "old flow")[7..QUIC_HEADER].to_vec();
+        thread::sleep(UDP_REUSE_QUIET + Duration::from_millis(200));
+        let dcid = rng.bytes(8);
+        let name = format!("c{case}.tenant1.test");
+        let (initial, rest) = if case == 2 {
+            let ch = client_hello_msg(Some(&name), 1500);
+            (initial_datagram(V1, &dcid, 0, 0, &ch[..900]), Some(initial_datagram(V1, &dcid, 1, 900, &ch[900..])))
+        } else {
+            (initial_datagram(V1, &dcid, 0, 0, &client_hello_msg(Some(&name), 100)), None)
+        };
+        assert_eq!(initial.len(), 1200);
+        let mut stale = vec![0x40];
+        stale.extend(&old_cid);
+        stale.extend(b"stale packet of the old connection");
+        stale.resize(1200, 0x5a);
+        // One batch, sent with GSO (equal-size segments, so the receiving listener gets them as one GRO batch).
+        let batch: Vec<u8> = if case == 0 { [&stale[..], &initial].concat() } else { [&initial[..], &stale].concat() };
+        sys::send_segments(old.as_raw_fd(), &batch, 1200, None).unwrap();
+        let mut buf = vec![0u8; 65536];
+        while let Ok(n) = old.recv(&mut buf) {
+            let (from, echoed) = buf[QUIC_HEADER..n].split_at(TAG);
+            if echoed == initial {
+                assert_eq!(from, tag(1, "quic"), "case {case}: the new connection's Initial reached tenant 0");
+            }
+            assert!(
+                echoed != stale.as_slice() || from == tag(0, "quic"),
+                "case {case}: an old packet reached tenant 1"
+            );
+        }
+        // The new connection is served by its own backend, and only its own datagrams come back (`exchange`
+        // fails on any other): resending its Initial if the batch's was dropped, then the rest of its ClientHello.
+        let what = format!("case {case}: new flow");
+        let mut sent = vec![initial.clone()];
+        match rest {
+            None => drop(exchange(&old, &initial, &tag(1, "quic"), &mut sent, &what)),
+            Some(second) => drop(exchange(&old, &second, &tag(1, "quic"), &mut sent, &what)),
+        }
+    }
+}
+
 /// A client that half-closes and then resets must not leave its connection (and the backend's) open for as long as
 /// the backend stays quiet.
 #[test]

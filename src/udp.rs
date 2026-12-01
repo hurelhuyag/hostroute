@@ -126,16 +126,18 @@ impl Worker {
                     let Some(dst) = d.dst else { continue };
                     let key = (sys::unmap(d.src), sys::unmap(SocketAddr::new(dst, port)));
                     let seg = d.seg.max(1);
-                    if self.superseded(key, &buf[..seg.min(d.len)]) {
+                    let data = &buf[..d.len];
+                    // A GRO batch holds datagrams of one client address, not necessarily of one connection: a reused
+                    // address can put an old connection's last packets and a new one's first in the same batch. It
+                    // goes whole (one send, the common case) only where that cannot matter; otherwise every datagram
+                    // is routed on its own, so each reaches its own connection's backend.
+                    if self.takes_whole_batch(key, data, seg) && self.udp_relay_up(key, data, seg) {
                         continue;
                     }
-                    // A GRO batch holds datagrams of one flow: an established flow takes it whole, including when one
-                    // of the batch's own datagrams just established it (the rest would otherwise be dropped).
-                    let mut rest = &buf[..d.len];
-                    while !rest.is_empty() && !self.udp_relay_up(key, rest, seg) {
-                        let (datagram, tail) = rest.split_at(seg.min(rest.len()));
-                        self.udp_datagram(datagram, key, lfd, (d.src, dst));
-                        rest = tail;
+                    for datagram in data.chunks(seg) {
+                        if !self.superseded(key, datagram) && !self.udp_relay_up(key, datagram, datagram.len()) {
+                            self.udp_datagram(datagram, key, lfd, (d.src, dst));
+                        }
                     }
                 }
                 Err(_) => errors += 1,
@@ -182,11 +184,31 @@ impl Worker {
         }
     }
 
-    /// Client -> backend for an established flow. False if the datagrams belong to no established flow.
+    /// Whether a batch can go to the client's flow whole: the flow is confirmed (its connection is settled) and the
+    /// batch holds only short-header packets (only a long-header one can start another connection).
+    fn takes_whole_batch(&self, key: Key, data: &[u8], seg: usize) -> bool {
+        let Some(&(idx, generation)) = self.flows.get(&key) else { return false };
+        matches!(self.slab.get(idx, generation), Some(Entry::Udp(f)) if matches!(f.state, State::Up { check: Check::Confirmed, .. }))
+            && data.chunks(seg).all(|d| d.first().is_some_and(|b| b & 0x80 == 0))
+    }
+
+    /// Client -> backend for an established flow. False if the datagrams belong to no established flow; true also
+    /// when they were dropped as another connection's.
     fn udp_relay_up(&mut self, key: Key, data: &[u8], seg: usize) -> bool {
         let Some(&(idx, generation)) = self.flows.get(&key) else { return false };
         let Some(Entry::Udp(f)) = self.slab.get_mut(idx, generation) else { return false };
         let State::Up { backend, check } = &mut f.state else { return false };
+        // Until its flow is confirmed, a client sends short-header packets only to a connection ID it learned from
+        // this backend (the flow learned it too). Any other is a leftover of an earlier connection from the same
+        // address, bound for that connection's backend: never this one. (Without connection IDs there is nothing
+        // to compare; such flows are confirmed by the backend instead.)
+        if matches!(check, Check::AwaitReply | Check::AwaitCid(_))
+            && data
+                .chunks(seg)
+                .any(|d| d.first().is_some_and(|b| b & 0x80 == 0) && !f.cids.iter().any(|c| addressed_to(d, c)))
+        {
+            return true;
+        }
         f.last = self.now;
         f.to_backend += data.len() as u64;
         let confirmed = match check {
@@ -209,6 +231,9 @@ impl Worker {
             let result = match self.slab.get_mut(idx, generation) {
                 Some(Entry::Udp(f)) => match &mut f.state {
                     State::Up { .. } => return,
+                    // A handshaking connection sends only long-header packets: a short-header one belongs to an
+                    // earlier connection from this address, and must not be queued for this flow's backend.
+                    State::Pending { .. } if d.first().is_some_and(|b| b & 0x80 == 0) => return,
                     State::Pending { queued, queued_bytes, .. }
                         if queued.len() >= MAX_QUEUED || *queued_bytes + d.len() > MAX_QUEUED_BYTES =>
                     {
