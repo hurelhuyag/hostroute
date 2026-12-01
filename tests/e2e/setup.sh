@@ -65,6 +65,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj 
     -addext 'subjectAltName=DNS:example.test,DNS:*.example.test' \
     -keyout /tmp/sni/key.pem -out /tmp/sni/cert.pem 2>/dev/null
 ip netns exec backend python3 /work/tests/e2e/backend.py /tmp/sni/cert.pem /tmp/sni/key.pem > /tmp/sni/backend.log 2>&1 &
+BACKEND=$!
 printf '%s\n' "$MAPPINGS" > "$MAP"
 # The status socket's directory belongs to the proxy's user, owner-only, as systemd's RuntimeDirectory would.
 install -d -o 65534 -g 65534 -m 0700 /tmp/sni/run

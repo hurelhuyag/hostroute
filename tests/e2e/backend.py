@@ -50,6 +50,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         digest = hashlib.sha256()
         while n > 0:
             chunk = self.rfile.read(min(n, 1 << 20))
+            if not chunk:  # the client went away mid-upload: nothing to answer
+                self.close_connection = True
+                return
             digest.update(chunk)
             n -= len(chunk)
         self.reply(digest.hexdigest().encode() + b"\n")

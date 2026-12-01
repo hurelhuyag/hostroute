@@ -316,7 +316,7 @@ struct Control<'a> {
 }
 
 impl Control<'_> {
-    fn run(&mut self, signals: RawFd, workers: Vec<JoinHandle<()>>) {
+    fn run(&mut self, signals: RawFd, workers: Vec<JoinHandle<Vec<sys::Fd>>>) {
         let files = [self.config.mappings.clone(), self.config_path.clone()];
         let dir = |f: &PathBuf| f.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_owned();
         let mut dirs = vec![dir(&files[0]), dir(&files[1])];
@@ -370,6 +370,7 @@ impl Control<'_> {
                 dirty = false;
                 self.reload(false);
             }
+            // A finished worker's result holds its UDP sockets (see `Worker::run`): they all close together, here.
             if stopping && workers.iter().all(|w| w.is_finished()) {
                 log!("all connections closed, exiting");
                 self.remove_status_socket();
@@ -379,7 +380,7 @@ impl Control<'_> {
     }
 
     /// Answers every waiting `hostroute status` request. Only root and the proxy's own user get the report.
-    fn answer_status(&mut self, workers: &[JoinHandle<()>], draining: bool) {
+    fn answer_status(&mut self, workers: &[JoinHandle<Vec<sys::Fd>>], draining: bool) {
         loop {
             let Some(Ok((mut stream, _))) = self.status.as_ref().map(UnixListener::accept) else { return };
             let _ = stream.set_nonblocking(false);
@@ -396,7 +397,7 @@ impl Control<'_> {
     }
 
     /// Asks every worker for a snapshot (they answer on their next loop pass) and renders the merged report.
-    fn status_report(&mut self, workers: &[JoinHandle<()>], draining: bool) -> String {
+    fn status_report(&mut self, workers: &[JoinHandle<Vec<sys::Fd>>], draining: bool) -> String {
         let request = status::REQUEST.fetch_add(1, Ordering::AcqRel) + 1;
         for &w in self.wakes {
             sys::eventfd_signal(w);

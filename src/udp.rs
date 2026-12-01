@@ -155,8 +155,8 @@ impl Worker {
     /// Flows are keyed by the client's address, so a new connection from an address an old flow still holds (the
     /// old connection ended, but its flow lingers until idle) would be relayed to the old connection's backend: to
     /// another tenant. A client long-header packet addressed to a connection ID the flow does not know belongs to a
-    /// new connection. Its Initial replaces a pending flow, or an established one quiet for `UDP_REUSE_QUIET`. Any
-    /// other such packet is dropped (true): never relayed to the old backend. The client resends its Initial, and
+    /// new connection, or to an earlier one. A new connection's Initial replaces a pending flow, or an established one
+    /// quiet for `UDP_REUSE_QUIET`. Any other such packet is dropped (true): never relayed to the wrong backend. The client resends its Initial, and
     /// gets its own flow once the old one has gone quiet.
     fn superseded(&mut self, key: Key, d: &[u8]) -> bool {
         let Some(&(idx, generation)) = self.flows.get(&key) else { return false };
@@ -171,13 +171,14 @@ impl Worker {
             return false;
         }
         match f.state {
-            // Still sniffing: its own packets all carry its original ID, so an Initial with another starts afresh.
-            State::Pending { .. } => {
-                if quic::is_initial(d) {
-                    self.remove_flow(idx);
-                }
+            // Still sniffing: its own packets all carry its original ID (the client learns no other before the
+            // backend answers), so an Initial with another starts afresh, and anything else with another is an
+            // earlier connection's, never queued for this one's backend.
+            State::Pending { .. } if quic::is_initial(d) => {
+                self.remove_flow(idx);
                 false
             }
+            State::Pending { .. } => true,
             State::Up { .. } if quic::is_initial(d) && self.now.duration_since(f.last) >= UDP_REUSE_QUIET => {
                 self.remove_flow(idx);
                 false

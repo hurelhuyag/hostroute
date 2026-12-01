@@ -85,6 +85,18 @@ check "300 MB download over tls (splice path)" "$(pattern_sha $N)" bash -c \
 head -c 200000000 /dev/urandom > /tmp/sni/upload
 check "200 MB upload over tls" "$(sha256sum < /tmp/sni/upload | cut -d' ' -f1)" \
     in_client $CURL --data-binary @/tmp/sni/upload https://www.example.test/sha256
+# An upload cut short: the backend must notice the end, not keep the tests' CPU busy (which would slow every later
+# test). CPU time it uses over 2 s, in clock ticks (100 a second): a spinning thread takes ~200.
+in_client python3 -c '
+import socket
+s = socket.create_connection(("198.51.100.1", 80))
+s.sendall(b"POST /sha256 HTTP/1.1\r\nHost: www.example.test\r\nContent-Length: 1000000\r\n\r\nonly this")
+s.close()'
+sleep 0.5
+cpu() { awk '{print $14 + $15}' /proc/$BACKEND/stat; }
+before=$(cpu); sleep 2; used=$(( $(cpu) - before ))
+[ $used -lt 50 ] && pass "backend idles after a truncated upload" \
+    || fail "backend idles after a truncated upload: it used $used ticks of CPU in 2 s"
 
 ok=$(seq 400 | xargs -P 100 -I{} ip netns exec client $CURL https://www.example.test/ 2>/dev/null | grep -c "peer=198.51.100.2")
 [ "$ok" = 400 ] && pass "400 requests, 100 concurrent" || fail "400 requests, 100 concurrent: $ok succeeded"
@@ -158,6 +170,13 @@ check "status when the proxy is not running" "hostroute: hostroute is not runnin
 # Graceful stop: open connections finish, new ones are refused, process exits.
 in_client $CURL --limit-rate 4M -o /tmp/sni/slow https://www.example.test/big?n=12000000 &
 SLOW=$!
+# QUIC connections that keep talking across the stop: workers with nothing open finish first, and the ones still
+# serving these must keep receiving their packets.
+QUICS=""
+for i in 1 2 3 4 5 6; do
+    in_client python3 /work/tests/e2e/quic_client.py 198.51.100.1 quic.example.test peer 5 > /tmp/sni/quic-$i 2>&1 &
+    QUICS="$QUICS $!"
+done
 sleep 1
 kill -TERM $PROXY
 sleep 0.3
@@ -165,6 +184,8 @@ in_client $CURL https://www.example.test/ > /dev/null && fail "draining proxy re
     || pass "draining proxy refuses new connections"
 wait $SLOW
 check "connection open across shutdown completes" "12000000" stat -c %s /tmp/sni/slow
+wait $QUICS
+check "QUIC connections open across shutdown keep working" "6" sh -c "cat /tmp/sni/quic-* | grep -c '^every request answered$'"
 # QUIC flows from the tests above count as finished after 30 s of silence while draining.
 for _ in $(seq 450); do kill -0 $PROXY 2>/dev/null || break; sleep 0.1; done
 kill -0 $PROXY 2>/dev/null && fail "proxy exits after draining" || pass "proxy exits after draining"

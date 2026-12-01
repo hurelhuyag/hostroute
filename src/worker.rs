@@ -195,7 +195,9 @@ impl Worker {
         Ok(w)
     }
 
-    pub fn run(mut self) {
+    /// Runs until drained after a stop; returns the UDP listeners, which must stay open until every worker is done
+    /// (see the end of the loop).
+    pub fn run(mut self) -> Vec<Fd> {
         let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; 1024];
         loop {
             let timeout = if !self.resume.is_empty() {
@@ -237,7 +239,18 @@ impl Worker {
             }
             self.expire();
             if self.draining && self.active == 0 {
-                return;
+                // Linux spreads a SO_REUSEPORT group's datagrams over its sockets by a hash modulo their number:
+                // closing this worker's UDP sockets would move other workers' QUIC flows to workers that do not
+                // know them, cutting those connections. The caller keeps them open until the process exits.
+                let slab = &mut self.slab;
+                return self
+                    .listeners
+                    .iter()
+                    .filter_map(|&idx| match slab.remove(idx) {
+                        Some(Entry::UdpListen(l)) => Some(l.fd),
+                        _ => None,
+                    })
+                    .collect();
             }
         }
     }

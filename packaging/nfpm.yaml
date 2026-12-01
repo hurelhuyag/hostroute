@@ -21,11 +21,13 @@ overrides:
       - libc6 (>= 2.28)
       - nftables
       - iproute2
+      - openssl # `hostroute check` (hostroute-check.service) reads certificates with it
   rpm:
     depends:
       - glibc >= 2.28
       - nftables
       - iproute
+      - openssl # `hostroute check` (hostroute-check.service) reads certificates with it
 
 contents:
   - src: stage/hostroute

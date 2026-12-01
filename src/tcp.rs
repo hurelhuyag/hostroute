@@ -616,8 +616,14 @@ fn pump(
                     progress = true;
                 }
                 // With data still in the pipe, EAGAIN may mean "pipe slots full" rather than "socket empty":
-                // keep the flag and retry once the pipe drains.
-                Err(e) if sys::would_block(&e) => *src_rd = d.pending > 0,
+                // keep the flag and retry once the pipe drains. With nothing in it, the pipe goes back: an idle
+                // direction holds none.
+                Err(e) if sys::would_block(&e) => {
+                    *src_rd = d.pending > 0;
+                    if d.pending == 0 {
+                        d.release(pool, true);
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -744,6 +750,22 @@ mod tests {
         d.release(&mut pool, false);
         assert!(pool.free.is_empty());
         assert_eq!(pool.held, 0);
+    }
+
+    /// A direction in bulk mode woken with nothing to read (its last splice did not drain the socket to EAGAIN, or
+    /// the other direction's event pumped it) must not keep the pipe it took for that read: an idle connection
+    /// would hold two descriptors against the worker's share until its next event.
+    #[test]
+    fn idle_direction_holds_no_pipe() {
+        let (_src_in, src) = nonblocking_pair();
+        let (dst, _dst_out) = nonblocking_pair();
+        let mut pool = PipePool::default();
+        let mut scratch = vec![0u8; 65536];
+        let mut d = Dir { bulk: true, ..Dir::default() };
+        let (mut rd, mut wr) = (true, true);
+        pump(&mut d, src.as_raw_fd(), dst.as_raw_fd(), (&mut rd, false), &mut wr, &mut pool, &mut scratch).unwrap();
+        assert!(!rd, "the source is empty");
+        assert_eq!(pool.held, 0, "an idle direction keeps a pipe with nothing in it");
     }
 
     #[test]

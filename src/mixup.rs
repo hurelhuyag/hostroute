@@ -222,7 +222,7 @@ fn start_with(n: usize, tcp: bool, udp: bool, limits: Limits) -> Proxy {
         let wake = sys::eventfd().unwrap();
         let raw = wake.raw();
         let worker = Worker::new(tcp_fds, udp_fds, wake, 1 << 20, limits, std::sync::mpsc::channel().0).unwrap();
-        p.workers.push((thread::spawn(move || worker.run()), raw));
+        p.workers.push((thread::spawn(move || drop(worker.run())), raw));
     }
     p
 }
@@ -479,8 +479,9 @@ fn reused_client_port_reaches_the_new_connections_backend() {
 fn reused_client_port_within_one_batch_never_crosses_tenants() {
     let proxy = start(1, false, true);
     // 0: the old connection's packet, then the new Initial. 1: the reverse. 2: the new ClientHello spans two
-    // Initials; the first shares a batch with an old packet, which must not be queued for the new backend.
-    for case in 0..3u64 {
+    // Initials; the first shares a batch with an old packet, which must not be queued for the new backend. 3: as 2,
+    // with the old packet a long-header (Handshake) one.
+    for case in 0..4u64 {
         let mut rng = Rng(0x6e0_0b47 + case);
         let old = quic_case_from(UdpSocket::bind("[::1]:0").unwrap(), proxy.udp, &mut rng, 10 + case as usize, Some(0));
         // The connection ID the old flow's backend chose: every reply of the test backend names it.
@@ -490,15 +491,18 @@ fn reused_client_port_within_one_batch_never_crosses_tenants() {
         thread::sleep(UDP_REUSE_QUIET + Duration::from_millis(200));
         let dcid = rng.bytes(8);
         let name = format!("c{case}.tenant1.test");
-        let (initial, rest) = if case == 2 {
+        let (initial, rest) = if case >= 2 {
             let ch = client_hello_msg(Some(&name), 1500);
             (initial_datagram(V1, &dcid, 0, 0, &ch[..900]), Some(initial_datagram(V1, &dcid, 1, 900, &ch[900..])))
         } else {
             (initial_datagram(V1, &dcid, 0, 0, &client_hello_msg(Some(&name), 100)), None)
         };
         assert_eq!(initial.len(), 1200);
-        let mut stale = vec![0x40];
+        let mut stale = if case == 3 { vec![0xe0, 0, 0, 0, 1, 8] } else { vec![0x40] };
         stale.extend(&old_cid);
+        if case == 3 {
+            stale.extend([0, 0x44, 0x00]); // no source connection ID; length
+        }
         stale.extend(b"stale packet of the old connection");
         stale.resize(1200, 0x5a);
         // One batch, sent with GSO (equal-size segments, so the receiving listener gets them as one GRO batch).

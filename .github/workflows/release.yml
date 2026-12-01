@@ -17,6 +17,9 @@ env:
   # Every build input is pinned: actions by commit, the packaging image by digest, tools and compiler by version.
   RUST_VERSION: "1.99.0"
   NFPM_IMAGE: goreleaser/nfpm:v2.41.1@sha256:ae35b40d48105782d4c29fc392ec5bb81439cc13a40bbd4eeea111e4842f3ca9
+  # Clean systems the packages are test-installed on: the oldest supported releases.
+  DEB_IMAGE: ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214
+  RPM_IMAGE: rockylinux:8@sha256:bb506c7fb739275cb4af329f8ff21c558af43b4398bf1bb3d93ae417dac92732
   ZIG_VERSION: "0.17.1"
   CARGO_ZIGBUILD_VERSION: "0.24.1"
 
@@ -92,6 +95,10 @@ jobs:
               -e VERSION -e NFPM_ARCH -e MAINTAINER -e HOMEPAGE \
               "$NFPM_IMAGE" package --config packaging/nfpm.yaml --packager $format --target dist/
           done
+      # Installed with apt and dnf on clean systems: every dependency is declared, and the binary runs there.
+      - name: Packages install on clean systems
+        if: matrix.arch == 'x86_64'
+        run: tests/packages.sh dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.arch }}

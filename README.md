@@ -482,6 +482,7 @@ tests/e2e/run.sh              # Docker (privileged): real namespaces, nftables, 
 tests/e2e/run.sh torture      # attacks under load, with socket and exact live-heap leak checks
 tests/e2e/run.sh systemd      # the shipped unit under a real systemd: unprivileged, sandboxed, reload, stop
 tests/bench/run.sh            # benchmark against nginx and HAProxy (see Benchmark)
+tests/packages.sh DIST        # the built .deb and .rpm, installed with apt and dnf on clean systems (on release)
 ```
 
 The torture suite runs, with legitimate traffic alongside each attack:
