@@ -97,8 +97,8 @@ sudo systemctl daemon-reload && sudo systemctl enable --now hostroute
 
 ## Running
 
-`hostroute run` takes its settings from `/etc/hostroute/hostroute.conf` (`-c FILE` for another path). Every setting
-is optional, and without the file it runs on the defaults. The package ships a commented copy that lists them all:
+`hostroute run` takes its settings from `/etc/hostroute/hostroute.conf`. Every setting is optional, and without the
+file it runs on the defaults. The package ships a commented copy that lists them all:
 
 ```
 #mappings = /etc/hostroute/mappings   # the domain -> backend file
@@ -108,15 +108,22 @@ is optional, and without the file it runs on the defaults. The package ships a c
 #max-handshakes = 32768               # see Hostile traffic (default 4096 per CPU)
 #handshake-timeout = 10
 #udp-idle-timeout = 300
+#status-socket = /run/hostroute/status.sock
 ```
+
+Keep the settings in that file, at that path: the service, the scheduled certificate check and every `hostroute`
+command read it from there, so they always agree on the mapping file. (`-c FILE` points a single command at another
+file, for manual runs and tests; a service started that way would be checked and edited through a different file.)
 
 - **Listeners:** each TCP port accepts only its own protocol. TLS sent to an `http` port, or plain HTTP to a `tls`
   port, is refused like malformed input. Setting any listener replaces all three defaults, so list every one you
   want.
 - **Applying changes:** the limits apply as soon as the file is saved (or on `systemctl reload hostroute`); a
-  changed `handshake-timeout` also applies to connections still handshaking. The mappings path and the listeners apply on restart. A file that fails to parse, or an unknown
-  setting, is rejected with a log line, and the current settings stay. Every start and reload logs the limits in
-  effect and the most memory they allow.
+  changed `handshake-timeout` also applies to connections still handshaking. The mappings path, the listeners and
+  the status socket apply on restart; restart right after changing `mappings`, since `hostroute add`, `ls` and
+  `check` use the new path at once. A file that fails to parse, or an unknown setting, is rejected with a log
+  line, and the current settings stay. Every start and reload logs the limits in effect and the most memory they
+  allow.
 - **Stopping:** `SIGTERM` stops accepting and exits once open connections finish.
 
 ### Network requirements
@@ -203,7 +210,10 @@ keep it. A peer that vanishes is detected by TCP keepalive after about 7 minutes
   unconfirmed until the client sends a packet addressed to the connection ID the backend chose, which only a
   client that really receives the backend's replies knows. Unconfirmed flows live 10 s. Each worker keeps at
   most 2048 unconfirmed and 1024 incomplete flows, evicting the oldest, so under a flood real clients still
-  get through.
+  get through. Until a flow is confirmed, its backend's packets reach the client only up to three times the bytes
+  the client sent (QUIC's anti-amplification rule, RFC 9000 §8.1), so a spoofed Initial cannot turn the proxy's
+  address into a reflector. Compliant QUIC servers, nginx included, stay within this on their own; it only stops
+  one that does not, and `hostroute status` shows the bytes it held back.
 - **Exhaustion:** each worker gets an equal share of the file descriptor limit (`LimitNOFILE`). At its share it
   resets new connections and drops new QUIC flows, and logs that it is at the limit. A connection is refused at
   the door; it never fails halfway because a pipe or backend socket could not be opened.
@@ -287,7 +297,7 @@ Since start                      HTTP        TLS       QUIC
   relayed                       12.1k     615.0k      44.8k
   not relayed                     203       3204        301
   relayed TCP connections ended: 627.1k closed, 312 reset; 1021 clients left before naming a host
-  QUIC flows confirmed: 44.6k
+  QUIC flows confirmed: 44.6k; backend bytes withheld from unconfirmed clients (3x limit): 0 B
 
 Refused TCP connections, since start
   no mapping for the name                                              2981

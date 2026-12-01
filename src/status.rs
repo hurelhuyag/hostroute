@@ -142,6 +142,8 @@ pub struct Stats {
     pub quic_relayed: u64,
     pub quic_confirmed: u64,
     pub quic_dropped: [u64; QuicDrop::COUNT],
+    /// Backend bytes not passed on to clients that had not proved their address (the 3x anti-amplification limit).
+    pub quic_withheld: u64,
     pub backends: HashMap<SocketAddr, Backend>,
 }
 
@@ -176,6 +178,7 @@ impl Stats {
         self.quic_new += o.quic_new;
         self.quic_relayed += o.quic_relayed;
         self.quic_confirmed += o.quic_confirmed;
+        self.quic_withheld += o.quic_withheld;
         for (addr, b) in &o.backends {
             self.backends.entry(*addr).or_default().add(b);
         }
@@ -300,7 +303,12 @@ pub fn render(info: &Info, stats: &Stats, g: &Gauges) -> String {
         count(stats.relay_reset),
         count(stats.client_left)
     );
-    let _ = writeln!(o, "  QUIC flows confirmed: {}", count(stats.quic_confirmed));
+    let _ = writeln!(
+        o,
+        "  QUIC flows confirmed: {}; backend bytes withheld from unconfirmed clients (3x limit): {}",
+        count(stats.quic_confirmed),
+        bytes(stats.quic_withheld)
+    );
 
     let reasons = |o: &mut String, title: &str, labels: &[&str], counts: &[u64]| {
         let _ = writeln!(o, "\n{title}");

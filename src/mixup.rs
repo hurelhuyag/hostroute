@@ -73,6 +73,10 @@ fn backends() {
         let port = hold.local_addr().unwrap().port();
         serve_hold(hold);
         mappings += &format!("hold.test 127.0.0.1 {port} {port}\n");
+        let (_, amp) = tcp_and_udp_on_one_port();
+        let port = amp.local_addr().unwrap().port();
+        serve_quic_amplifying(amp);
+        mappings += &format!("amp.test 127.0.0.1 {port} {port}\n");
         mapping::install(Table::parse(&mappings).unwrap());
     });
 }
@@ -130,6 +134,23 @@ fn serve_quic(socket: UdpSocket, tenant: usize) {
             reply.extend(&tag);
             reply.extend(&buf[..n]);
             let _ = socket.send_to(&reply, peer);
+        }
+    });
+}
+
+/// A QUIC server that ignores anti-amplification: answers every datagram with ten 1200-byte long-header datagrams,
+/// each naming its connection ID where `serve_quic`'s replies do.
+fn serve_quic_amplifying(socket: UdpSocket) {
+    thread::spawn(move || {
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let (_, peer) = socket.recv_from(&mut buf).unwrap();
+            for i in 0..10u8 {
+                let mut reply = vec![0xc0, 0, 0, 0, 1, 0, 8, 0xa3, 0xa3, 0xa3, 0xa3, 0, 0, 0, 1];
+                reply.push(i);
+                reply.resize(1200, 0xaa);
+                let _ = socket.send_to(&reply, peer);
+            }
         }
     });
 }
@@ -503,6 +524,37 @@ fn reused_client_port_within_one_batch_never_crosses_tenants() {
             Some(second) => drop(exchange(&old, &second, &tag(1, "quic"), &mut sent, &what)),
         }
     }
+}
+
+/// Until a client proves its address, a backend that sends more than three times what it received (as a server
+/// ignoring anti-amplification would, answering a spoofed Initial) gets only that much through: the proxy's address
+/// cannot be used as a reflector. Once the client is confirmed, nothing is held back.
+#[test]
+fn unconfirmed_flows_get_at_most_three_times_what_they_sent() {
+    let proxy = start(1, false, true);
+    let mut rng = Rng(0xa3a3);
+    let sock = UdpSocket::bind("[::1]:0").unwrap();
+    sock.connect(proxy.udp).unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+    let initial = initial_datagram(V1, &rng.bytes(8), 0, 0, &client_hello_msg(Some("amp.test"), 100));
+    sock.send(&initial).unwrap();
+    let mut buf = vec![0u8; 65536];
+    let (mut got, mut cid) = (0, Vec::new());
+    while let Ok(n) = sock.recv(&mut buf) {
+        got += n;
+        cid = buf[7..QUIC_HEADER].to_vec();
+    }
+    assert!(got > 0 && got <= 3 * initial.len(), "an unconfirmed client got {got} bytes for {}", initial.len());
+    // A packet to the backend's connection ID proves the address: the backend's next ten datagrams all arrive.
+    let mut confirm = vec![0x40];
+    confirm.extend(&cid);
+    confirm.resize(100, 1);
+    sock.send(&confirm).unwrap();
+    let mut after = 0;
+    while sock.recv(&mut buf).is_ok() {
+        after += 1;
+    }
+    assert_eq!(after, 10, "a confirmed client must get everything its backend sends");
 }
 
 /// A client that half-closes and then resets must not leave its connection (and the backend's) open for as long as

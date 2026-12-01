@@ -36,6 +36,8 @@ pub const MAX_PENDING: usize = 1024;
 pub const MAX_UNCONFIRMED: usize = 2048;
 /// Connection IDs remembered per flow (a handshake uses two or three).
 const MAX_CIDS: usize = 4;
+/// Bytes a backend may send a client per byte received from it, until the client proved its address.
+const AMPLIFICATION: u64 = 3;
 /// Consecutive receive errors (ICMP reports and the like) tolerated before yielding to the event loop.
 const MAX_ERRORS: usize = 8;
 
@@ -394,6 +396,7 @@ impl Worker {
         let mut errors = 0;
         let mut relayed = false;
         let mut confirmed = false;
+        let mut withheld = 0;
         let mut handled = 0;
         while errors < MAX_ERRORS {
             if handled == DATAGRAM_BUDGET {
@@ -428,8 +431,22 @@ impl Worker {
                         }
                         _ => {}
                     }
-                    let _ = sys::send_segments(f.listener, &self.buf[..d.len], d.seg, Some(f.reply_to));
-                    f.to_client += d.len as u64;
+                    // Anti-amplification (RFC 9000 section 8.1): until the client proved its address, the backend
+                    // may send it at most three times what it received from it, or a spoofed source would make this
+                    // proxy's address a reflector. Compliant QUIC servers stay within this by themselves (it is the
+                    // same bytes they count); this only stops one that does not. Whole datagrams that fit go out.
+                    let mut len = d.len;
+                    if *check != Check::Confirmed {
+                        let allowed = (AMPLIFICATION * f.to_backend).saturating_sub(f.to_client) as usize;
+                        if len > allowed {
+                            len = allowed / d.seg * d.seg;
+                            withheld += (d.len - len) as u64;
+                        }
+                    }
+                    if len > 0 {
+                        let _ = sys::send_segments(f.listener, &self.buf[..len], d.seg, Some(f.reply_to));
+                        f.to_client += len as u64;
+                    }
                 }
                 Err(_) => errors += 1,
             }
@@ -440,6 +457,7 @@ impl Worker {
         if relayed {
             f.last = self.now;
         }
+        self.stats.quic_withheld += withheld;
         if confirmed {
             self.confirm(idx, generation);
         }
