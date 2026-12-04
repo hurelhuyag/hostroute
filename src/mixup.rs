@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
@@ -20,6 +20,8 @@ use crate::quic::V1;
 use crate::quic::tests::initial_datagram;
 use crate::sniff::tests::{client_hello_msg, records};
 use crate::sys;
+use crate::tcp::STALLED_PEER_TIMEOUT;
+use crate::udp::MAX_UNCONFIRMED;
 use crate::worker::{Limits, SHUTDOWN, UDP_REUSE_QUIET, Worker};
 
 const TENANTS: usize = 6;
@@ -77,6 +79,16 @@ fn backends() {
         let port = amp.local_addr().unwrap().port();
         serve_quic_amplifying(amp);
         mappings += &format!("amp.test 127.0.0.1 {port} {port}\n");
+        let (_, bare) = tcp_and_udp_on_one_port();
+        let port = bare.local_addr().unwrap().port();
+        serve_quic_without_ids(bare);
+        mappings += &format!("bare.test 127.0.0.1 {port} {port}\n");
+        for (name, serve) in [("flood.test", serve_flood as fn(TcpListener)), ("stall.test", serve_stall)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            serve(listener);
+            mappings += &format!("{name} 127.0.0.1 {port} {port}\n");
+        }
         mapping::install(Table::parse(&mappings).unwrap());
     });
 }
@@ -155,6 +167,27 @@ fn serve_quic_amplifying(socket: UdpSocket) {
     });
 }
 
+/// Datagrams `bare.test` received.
+static BARE_RECEIVED: AtomicUsize = AtomicUsize::new(0);
+
+/// A QUIC server without connection IDs of its own (a zero-length Source Connection ID) that sends application
+/// data before it heard from the client a second time, as servers do (0.5-RTT): answers every datagram with one
+/// long-header datagram and ten short-header ones, 1200 bytes each.
+fn serve_quic_without_ids(socket: UdpSocket) {
+    thread::spawn(move || {
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let (_, peer) = socket.recv_from(&mut buf).unwrap();
+            BARE_RECEIVED.fetch_add(1, Ordering::SeqCst);
+            for i in 0..11u8 {
+                let mut reply = if i == 0 { vec![0xc0, 0, 0, 0, 1, 0, 0] } else { vec![0x40, i] };
+                reply.resize(1200, 0xbb);
+                let _ = socket.send_to(&reply, peer);
+            }
+        }
+    });
+}
+
 /// Resets seen by `hold.test` connections after their client half-closed.
 static HOLD_RESETS: AtomicUsize = AtomicUsize::new(0);
 
@@ -188,11 +221,43 @@ fn serve_hold(listener: TcpListener) {
     });
 }
 
+/// Connections `flood.test` has given up on and reset.
+static FLOOD_RESETS: AtomicUsize = AtomicUsize::new(0);
+
+/// Sends without pause until its peer has taken nothing for a while, then resets the connection, like a server
+/// whose send timeout ran out on a client that stopped reading.
+fn serve_flood(listener: TcpListener) {
+    thread::spawn(move || {
+        for s in listener.incoming() {
+            let mut s = s.unwrap();
+            thread::spawn(move || {
+                s.set_write_timeout(Some(Duration::from_millis(300))).unwrap();
+                let chunk = vec![0x5au8; 64 * 1024];
+                while s.write_all(&chunk).is_ok() {}
+                sys::linger0(s.as_raw_fd());
+                drop(s);
+                FLOOD_RESETS.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+}
+
+/// Accepts and then neither reads nor writes, like a server stuck mid-request.
+fn serve_stall(listener: TcpListener) {
+    thread::spawn(move || {
+        let mut held = Vec::new();
+        for s in listener.incoming() {
+            held.push(s.unwrap());
+        }
+    });
+}
+
 struct Proxy {
     http: SocketAddr,
     tls: SocketAddr,
     udp: SocketAddr,
-    workers: Vec<(JoinHandle<()>, RawFd)>,
+    /// Each worker with its wake descriptor, owned here as the control thread owns it in production.
+    workers: Vec<(JoinHandle<()>, sys::Fd)>,
 }
 
 /// `n` workers sharing an HTTP, a TLS and a UDP port on `[::1]` through SO_REUSEPORT, as in production.
@@ -220,9 +285,8 @@ fn start_with(n: usize, tcp: bool, udp: bool, limits: Limits) -> Proxy {
             udp_fds.push(fd);
         }
         let wake = sys::eventfd().unwrap();
-        let raw = wake.raw();
-        let worker = Worker::new(tcp_fds, udp_fds, wake, 1 << 20, limits, std::sync::mpsc::channel().0).unwrap();
-        p.workers.push((thread::spawn(move || drop(worker.run())), raw));
+        let worker = Worker::new(tcp_fds, udp_fds, wake.raw(), 1 << 20, limits, std::sync::mpsc::channel().0).unwrap();
+        p.workers.push((thread::spawn(move || drop(worker.run())), wake));
     }
     p
 }
@@ -232,13 +296,30 @@ fn start_with(n: usize, tcp: bool, udp: bool, limits: Limits) -> Proxy {
 fn drain(p: Proxy) {
     SHUTDOWN.store(true, Ordering::Release);
     for (_, wake) in &p.workers {
-        sys::eventfd_signal(*wake);
+        sys::eventfd_signal(wake.raw());
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     while !p.workers.iter().all(|(w, _)| w.is_finished()) {
         assert!(Instant::now() < deadline, "a worker still holds connections after every client finished");
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Whether the workers hold nothing any more: asked to drain, each exits within `wait` only if no connection or
+/// flow is left open in it.
+fn drains(p: Proxy, wait: Duration) -> bool {
+    SHUTDOWN.store(true, Ordering::Release);
+    let deadline = Instant::now() + wait;
+    while !p.workers.iter().all(|(w, _)| w.is_finished()) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        for (_, wake) in &p.workers {
+            sys::eventfd_signal(wake.raw());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    true
 }
 
 fn first_difference(got: &[u8], want: &[u8]) -> String {
@@ -530,35 +611,208 @@ fn reused_client_port_within_one_batch_never_crosses_tenants() {
     }
 }
 
-/// Until a client proves its address, a backend that sends more than three times what it received (as a server
-/// ignoring anti-amplification would, answering a spoofed Initial) gets only that much through: the proxy's address
-/// cannot be used as a reflector. Once the client is confirmed, nothing is held back.
-/// An Initial that would replace a quiet flow (a new connection from the same address) replaces it only if it is
+/// A flow to `tenant` whose client proved its address, gone quiet long enough for a new connection from its address
+/// to be taken seriously: its socket, a packet of its connection with `seq` as content, and what it sent so far.
+fn quiet_confirmed_flow(
+    proxy: SocketAddr,
+    rng: &mut Rng,
+    tenant: usize,
+) -> (UdpSocket, impl Fn(u8) -> Vec<u8> + use<>, Vec<Vec<u8>>) {
+    let sock = UdpSocket::bind("[::1]:0").unwrap();
+    sock.connect(proxy).unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
+    let (tag, what) = (tag(tenant, "quic"), "quiet flow");
+    let hello = client_hello_msg(Some(&format!("q.tenant{tenant}.test")), 100);
+    let mut sent = Vec::new();
+    let reply = exchange(&sock, &initial_datagram(V1, &rng.bytes(8), 0, 0, &hello), &tag, &mut sent, what);
+    let cid = reply[7..QUIC_HEADER].to_vec();
+    let short = move |seq: u8| [vec![0x40], cid.clone(), vec![seq; 40]].concat();
+    exchange(&sock, &short(1), &tag, &mut sent, what); // confirms the flow
+    thread::sleep(UDP_REUSE_QUIET + Duration::from_millis(300));
+    (sock, short, sent)
+}
+
+/// Everything waiting on `sock`, as (backend tag, echoed datagram).
+fn replies(sock: &UdpSocket) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut buf = vec![0u8; 65536];
+    let mut all = Vec::new();
+    while let Ok(n) = sock.recv(&mut buf) {
+        let (from, echoed) = buf[QUIC_HEADER..n].split_at(TAG);
+        all.push((from.to_vec(), echoed.to_vec()));
+    }
+    all
+}
+
+/// An Initial that would replace a quiet flow (a new connection from the same address) is taken up only if it is
 /// valid: a forged one, which anyone can send from a spoofed address, must not cut a working connection.
 #[test]
 fn forged_initial_never_cuts_a_quiet_flow() {
     let proxy = start(1, false, true);
     let mut rng = Rng(0xf0_7ed);
-    let sock = UdpSocket::bind("[::1]:0").unwrap();
-    sock.connect(proxy.udp).unwrap();
-    sock.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
-    let (tag, what) = (tag(2, "quic"), "quiet flow");
-    let hello = client_hello_msg(Some("q.tenant2.test"), 100);
-    let mut sent = Vec::new();
-    let reply = exchange(&sock, &initial_datagram(V1, &rng.bytes(8), 0, 0, &hello), &tag, &mut sent, what);
-    let cid = reply[7..QUIC_HEADER].to_vec();
-    let short = |seq: u8| [vec![0x40], cid.clone(), vec![seq; 40]].concat();
-    exchange(&sock, &short(1), &tag, &mut sent, what); // confirms the flow
-    thread::sleep(UDP_REUSE_QUIET + Duration::from_millis(300));
+    let (sock, short, mut sent) = quiet_confirmed_flow(proxy.udp, &mut rng, 2);
     // An Initial for another connection ID whose protection does not verify.
     let mut forged = initial_datagram(V1, &rng.bytes(8), 0, 0, &client_hello_msg(Some("q.tenant3.test"), 100));
     let last = forged.len() - 1;
     forged[last] ^= 1;
     sock.send(&forged).unwrap();
     thread::sleep(Duration::from_millis(100));
-    exchange(&sock, &short(2), &tag, &mut sent, "the quiet flow after a forged Initial");
+    exchange(&sock, &short(2), &tag(2, "quic"), &mut sent, "the quiet flow after a forged Initial");
 }
 
+/// Initial keys are public, so an off-path attacker can send a correctly protected Initial from a client's address
+/// (guessing its port), naming any tenant. That must not take the client's connection away: the client proved its
+/// address, the newcomer has not. The newcomer is served beside it and takes the address over only once it proves
+/// itself too (`reused_client_port_reaches_the_new_connections_backend`), which a spoofer cannot.
+#[test]
+fn spoofed_initial_never_cuts_a_quiet_flow() {
+    let proxy = start(1, false, true);
+    let mut rng = Rng(0x5b00_0fed);
+    let (sock, short, mut sent) = quiet_confirmed_flow(proxy.udp, &mut rng, 2);
+    let spoofed = initial_datagram(V1, &rng.bytes(8), 0, 0, &client_hello_msg(Some("q.tenant3.test"), 100));
+    sock.send(&spoofed).unwrap();
+    // The named backend's answer reaches the client's address (within the 3x limit), nothing of the client's does.
+    for (from, echoed) in replies(&sock) {
+        assert_eq!((from, &echoed), (tag(3, "quic"), &spoofed), "only the spoofed Initial went to its backend");
+    }
+    exchange(&sock, &short(2), &tag(2, "quic"), &mut sent, "the quiet flow after a spoofed Initial");
+    // And the spoofed connection gets none of the client's packets while it lasts.
+    for seq in 3..8 {
+        exchange(&sock, &short(seq), &tag(2, "quic"), &mut sent, "the quiet flow beside a spoofed one");
+    }
+}
+
+/// The other half of that: a new connection from a confirmed flow's address that does prove itself (port reuse by
+/// the client's OS or a NAT) takes the address over, and the earlier connection's flow is gone.
+#[test]
+fn proven_new_connection_takes_the_address_over() {
+    let proxy = start(1, false, true);
+    let mut rng = Rng(0x7a4e_0fe6);
+    let (sock, old_short, _) = quiet_confirmed_flow(proxy.udp, &mut rng, 2);
+    let (tag, what, mut sent) = (tag(3, "quic"), "new connection", Vec::new());
+    let initial = initial_datagram(V1, &rng.bytes(8), 0, 0, &client_hello_msg(Some("q.tenant3.test"), 100));
+    let reply = exchange(&sock, &initial, &tag, &mut sent, what);
+    let short = |seq: u8| [vec![0x40], reply[7..QUIC_HEADER].to_vec(), vec![seq; 60]].concat();
+    exchange(&sock, &short(1), &tag, &mut sent, what); // proves the address
+    // From here on the address is the new connection's: nothing sent from it reaches the earlier backend.
+    exchange(&sock, &old_short(9), &tag, &mut sent, "a late packet of the earlier connection");
+    exchange(&sock, &short(2), &tag, &mut sent, what);
+}
+
+/// A new connection that loses its flow before it proved its address (evicted as the oldest unconfirmed one under
+/// a flood of new flows) leaves its packets without a flow. They are dropped: they must not fall to the earlier
+/// connection's flow, whose backend may be another tenant's.
+#[test]
+fn packets_of_an_evicted_new_connection_never_reach_the_earlier_backend() {
+    let proxy = start(1, false, true);
+    let mut rng = Rng(0x0e71_c7ed);
+    let (sock, short, mut sent) = quiet_confirmed_flow(proxy.udp, &mut rng, 2);
+    let initial = initial_datagram(V1, &rng.bytes(8), 0, 0, &client_hello_msg(Some("q.tenant3.test"), 100));
+    let reply = exchange(&sock, &initial, &tag(3, "quic"), &mut Vec::new(), "new connection");
+    for i in 0..MAX_UNCONFIRMED {
+        let flood = UdpSocket::bind("[::1]:0").unwrap();
+        flood.connect(proxy.udp).unwrap();
+        flood.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
+        let d = initial_datagram(V1, &rng.bytes(8), 0, 0, &client_hello_msg(Some(&format!("f{i}.tenant5.test")), 100));
+        exchange(&flood, &d, &tag(5, "quic"), &mut Vec::new(), "flood");
+    }
+    replies(&sock);
+    let stray = [vec![0x40], reply[7..QUIC_HEADER].to_vec(), vec![7; 40]].concat();
+    for _ in 0..3 {
+        sock.send(&stray).unwrap();
+    }
+    assert!(replies(&sock).is_empty(), "a packet of the evicted connection was relayed");
+    exchange(&sock, &short(2), &tag(2, "quic"), &mut sent, "the earlier connection");
+}
+
+/// A client's first connection ID is at least 8 bytes (RFC 9000 section 7.2; servers drop shorter ones). The proxy
+/// must refuse them too: a flow knows its connection's packets by their IDs, and an empty ID would match every
+/// packet, so a spoofed Initial with one could draw a client's packets to another tenant's backend.
+#[test]
+fn short_connection_ids_start_no_flow() {
+    let proxy = start(1, false, true);
+    let mut rng = Rng(0x0e39_7c1d);
+    let (sock, short, mut sent) = quiet_confirmed_flow(proxy.udp, &mut rng, 2);
+    for len in [0, 1, 7] {
+        let spoofed = initial_datagram(V1, &rng.bytes(len), 0, 0, &client_hello_msg(Some("q.tenant3.test"), 100));
+        sock.send(&spoofed).unwrap();
+        assert!(replies(&sock).is_empty(), "an Initial with a {len}-byte connection ID was relayed");
+        exchange(&sock, &short(2 + len as u8), &tag(2, "quic"), &mut sent, "the client's own connection");
+    }
+    // From an address without a flow, too.
+    let fresh = UdpSocket::bind("[::1]:0").unwrap();
+    fresh.connect(proxy.udp).unwrap();
+    fresh.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
+    fresh.send(&initial_datagram(V1, &rng.bytes(4), 0, 0, &client_hello_msg(Some("q.tenant3.test"), 100))).unwrap();
+    assert!(replies(&fresh).is_empty(), "an Initial with a 4-byte connection ID started a flow");
+}
+
+/// A backend's reset must end its connection even when the client takes no data: with a response waiting for the
+/// client, nothing reads the backend any more, and a connection whose backend is long gone would stay open for as
+/// long as the client keeps its end up (a cheap way to use up a worker's descriptors).
+#[test]
+fn backend_reset_reaches_a_client_that_stopped_reading() {
+    let proxy = start(1, true, false);
+    let before = FLOOD_RESETS.load(Ordering::SeqCst);
+    let mut s = TcpStream::connect(proxy.http).unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: flood.test\r\n\r\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while FLOOD_RESETS.load(Ordering::SeqCst) == before {
+        assert!(Instant::now() < deadline, "the backend never gave up on the client");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(drains(proxy, 4 * STALLED_PEER_TIMEOUT), "the connection outlived its backend's reset");
+    drop(s); // open, and never read, until here
+}
+
+/// But a reset does not make worthless what was sent before it, and a client that is not reading this moment has
+/// not stopped reading: the connection stays until the client has taken what the proxy holds for it, or has taken
+/// nothing for `STALLED_PEER_TIMEOUT`.
+#[test]
+fn backend_reset_leaves_a_slow_client_time_to_read() {
+    let proxy = start(1, true, false);
+    let before = FLOOD_RESETS.load(Ordering::SeqCst);
+    let mut s = TcpStream::connect(proxy.http).unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: flood.test\r\n\r\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while FLOOD_RESETS.load(Ordering::SeqCst) == before {
+        assert!(Instant::now() < deadline, "the backend never gave up on the client");
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_millis(300));
+    // Asked to drain, the worker exits at once unless it still holds the connection.
+    SHUTDOWN.store(true, Ordering::Release);
+    sys::eventfd_signal(proxy.workers[0].1.raw());
+    thread::sleep(Duration::from_millis(200));
+    assert!(!proxy.workers[0].0.is_finished(), "the connection was cut while its client could still read");
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (mut buf, mut got) = (vec![0u8; 64 * 1024], 0);
+    while let Ok(n) = s.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    assert!(got > 0);
+    assert!(drains(proxy, Duration::from_secs(3)), "the connection outlived its backend's reset");
+}
+
+/// The same the other way round: a client that resets while its upload waits for a backend that is not reading.
+#[test]
+fn client_reset_reaches_a_backend_that_stopped_reading() {
+    let proxy = start(1, true, false);
+    let mut s = TcpStream::connect(proxy.http).unwrap();
+    s.set_write_timeout(Some(Duration::from_millis(300))).unwrap();
+    s.write_all(b"POST / HTTP/1.1\r\nHost: stall.test\r\n\r\n").unwrap();
+    let chunk = vec![0xa5u8; 64 * 1024];
+    while s.write_all(&chunk).is_ok() {}
+    sys::linger0(s.as_raw_fd());
+    drop(s);
+    assert!(drains(proxy, 4 * STALLED_PEER_TIMEOUT), "the connection outlived its client's reset");
+}
+
+/// Until a client proves its address, a backend that sends more than three times what it received (as a server
+/// ignoring anti-amplification would, answering a spoofed Initial) gets only that much through: the proxy's address
+/// cannot be used as a reflector. Once the client is confirmed, nothing is held back.
 #[test]
 fn unconfirmed_flows_get_at_most_three_times_what_they_sent() {
     let proxy = start(1, false, true);
@@ -585,6 +839,36 @@ fn unconfirmed_flows_get_at_most_three_times_what_they_sent() {
         after += 1;
     }
     assert_eq!(after, 10, "a confirmed client must get everything its backend sends");
+}
+
+/// Only the client can prove its address. A backend that uses no connection IDs gives it nothing to prove it with,
+/// and what the backend sends proves nothing (a server sends application data right after its handshake flight,
+/// before the client answered): its flows stay unconfirmed, within the 3x limit and the unconfirmed-flow cap, also
+/// when the Initial was spoofed. Such a backend's QUIC is not relayed beyond that; its clients fall back to TCP.
+#[test]
+fn a_backend_cannot_confirm_its_own_flows() {
+    let proxy = start(1, false, true);
+    let mut rng = Rng(0xba4e);
+    let sock = UdpSocket::bind("[::1]:0").unwrap();
+    sock.connect(proxy.udp).unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+    let before = BARE_RECEIVED.load(Ordering::SeqCst);
+    let initial = initial_datagram(V1, &rng.bytes(8), 0, 0, &client_hello_msg(Some("bare.test"), 100));
+    sock.send(&initial).unwrap();
+    let mut buf = vec![0u8; 65536];
+    let mut got = 0;
+    while let Ok(n) = sock.recv(&mut buf) {
+        got += n;
+    }
+    // The client's next packets are addressed to the backend's (empty) ID: to no connection the proxy can tell.
+    let mut handshake = vec![0xe0, 0, 0, 0, 1, 0, 0, 0x44, 0xa0];
+    handshake.resize(1200, 0x11);
+    sock.send(&handshake).unwrap();
+    while let Ok(n) = sock.recv(&mut buf) {
+        got += n;
+    }
+    assert_eq!(BARE_RECEIVED.load(Ordering::SeqCst) - before, 1, "only the Initial is relayed");
+    assert!(got > 0 && got <= 3 * initial.len(), "an unconfirmed client got {got} bytes for {}", initial.len());
 }
 
 /// A client that half-closes and then resets must not leave its connection (and the backend's) open for as long as

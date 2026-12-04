@@ -37,6 +37,9 @@ pub const CONN_FDS: usize = 6;
 /// Reads allowed before the first bytes must be routable. Real clients deliver a ClientHello or request head in
 /// a few segments; a client trickling bytes would otherwise make every read re-parse the whole buffer.
 pub const MAX_SNIFF_READS: u8 = 64;
+/// Once one side of a connection has failed, how long the other may go without taking any of what is still
+/// waiting for it (nginx's `send_timeout` default; short in tests).
+pub const STALLED_PEER_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -143,6 +146,11 @@ pub struct Conn {
     /// The peer's socket is closed or failed (EPOLLHUP/ERR: reset or timed out, not just a FIN).
     client_gone: bool,
     backend_gone: bool,
+    /// The peer's socket failed (EPOLLERR: a reset, or a keepalive or retransmission timeout).
+    client_failed: bool,
+    backend_failed: bool,
+    /// One side failed, and the other was given `STALLED_PEER_TIMEOUT` to take what waits for it.
+    on_notice: bool,
     /// Set when the backend could not be reached from the client's own address (address families differ).
     not_transparent: Option<SocketAddr>,
     /// The backend picked for it, once routed.
@@ -210,6 +218,9 @@ impl Worker {
                 backend_hup: false,
                 client_gone: false,
                 backend_gone: false,
+                client_failed: false,
+                backend_failed: false,
+                on_notice: false,
                 not_transparent: None,
                 target: None,
                 connect_started: None,
@@ -273,16 +284,19 @@ impl Worker {
         let writable = mask & (libc::EPOLLOUT | libc::EPOLLHUP | libc::EPOLLERR) as u32 != 0;
         let hup = mask & (libc::EPOLLRDHUP | libc::EPOLLHUP | libc::EPOLLERR) as u32 != 0;
         let gone = mask & (libc::EPOLLHUP | libc::EPOLLERR) as u32 != 0;
+        let failed = mask & libc::EPOLLERR as u32 != 0;
         if side == 0 {
             c.client_rd |= readable;
             c.client_wr |= writable;
             c.client_hup |= hup;
             c.client_gone |= gone;
+            c.client_failed |= failed;
         } else {
             c.backend_rd |= readable;
             c.backend_wr |= writable;
             c.backend_hup |= hup;
             c.backend_gone |= gone;
+            c.backend_failed |= failed;
         }
         let tok = token(idx, generation, 1);
         let was_handshaking = c.phase != Phase::Relay;
@@ -441,10 +455,26 @@ fn drive(
                 // would notice, and that may never come while the other side stays quiet (a long-poll, an idle
                 // WebSocket): the connection would be held open indefinitely. Pass the reset on at once.
                 let gone = (c.up.done && c.client_gone) || (c.down.done && c.backend_gone);
+                // A failed socket is normally noticed by the read or write that hits its error. But while data
+                // waits for a peer that is not taking it, the failed side is neither read (nowhere to put more) nor
+                // written to (nothing to send): a connection whose backend reset it would stay open for as long as a
+                // client that stopped reading keeps its end up, and the other way round. The failure alone must
+                // not end it either: a peer slower than the sender is in this state all the time, and still takes
+                // what was sent before the reset. So the surviving side is put on notice: from now on the kernel
+                // fails it too once it has taken nothing for `STALLED_PEER_TIMEOUT`, and that ends the connection.
+                let failed = c.client_failed || c.backend_failed;
                 return match (up, down) {
                     (Ok(_), Ok(_)) if c.up.done && c.down.done => (Outcome::Close, false),
                     (Ok(_), Ok(_)) if gone => (Outcome::Abort, false),
-                    (Ok(a), Ok(b)) => (Outcome::Keep, a || b),
+                    (Ok(false), Ok(false)) if c.client_failed && c.backend_failed => (Outcome::Abort, false),
+                    (Ok(a), Ok(b)) => {
+                        if failed && !c.on_notice {
+                            c.on_notice = true;
+                            let survivor = if c.client_failed { backend } else { client };
+                            sys::tcp_user_timeout(survivor, STALLED_PEER_TIMEOUT);
+                        }
+                        (Outcome::Keep, a || b)
+                    }
                     _ => (Outcome::Abort, false),
                 };
             }

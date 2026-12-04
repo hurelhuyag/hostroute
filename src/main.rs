@@ -299,9 +299,9 @@ fn run(config_path: Option<PathBuf>) -> Result<String, String> {
         };
         let tcp_fds = tcp.iter().map(|(a, p)| listen(a, false).map(|fd| (fd, *p))).collect::<Result<Vec<_>, _>>()?;
         let udp_fds = config.udp.iter().map(|a| listen(a, true)).collect::<Result<Vec<_>, _>>()?;
+        // Owned here, not by the worker: see `Control::wakes`.
         let wake = sys::eventfd().map_err(|e| format!("eventfd: {e}"))?;
-        wakes.push(wake.raw());
-        let worker = Worker::new(tcp_fds, udp_fds, wake, fd_budget, limits, status_tx.clone())
+        let worker = Worker::new(tcp_fds, udp_fds, wake.raw(), fd_budget, limits, status_tx.clone())
             .map_err(|e| format!("worker setup: {e}"))?;
         let handle = thread::Builder::new()
             .name(format!("worker-{i}"))
@@ -311,6 +311,7 @@ fn run(config_path: Option<PathBuf>) -> Result<String, String> {
             })
             .map_err(|e| format!("spawn: {e}"))?;
         workers.push(handle);
+        wakes.push(wake);
     }
     let addrs: Vec<String> = config
         .http
@@ -349,6 +350,59 @@ fn run(config_path: Option<PathBuf>) -> Result<String, String> {
     Ok(String::new())
 }
 
+/// Changes usually arrive as a burst of events: a reload waits until things have been quiet for this long.
+const RELOAD_QUIET: Duration = Duration::from_millis(100);
+/// How long a newly created file is given to be closed by its writer before it is read as it is.
+const WRITE_GRACE: Duration = Duration::from_secs(2);
+
+/// Decides when changes to the watched files are reloaded. A reload reads a whole file, so it waits for the
+/// file to be whole: written and closed, or renamed into place. A file that was only created is still being
+/// written, empty or cut off mid-line, and would parse as fewer mappings (or none: every tenant refused); the
+/// event to wait for is its writer's close, whatever came before (as in `rm f; generator > f`). The wait is
+/// bounded, since a close need not follow: a file can also appear complete, as a link.
+struct Changes {
+    /// A file changed: reload from then on.
+    quiet_at: Option<Instant>,
+    /// Per file: it was created and not closed yet. Not read before then, and read anyway after.
+    open_until: Vec<Option<Instant>>,
+}
+
+impl Changes {
+    fn new(files: usize) -> Self {
+        Changes { quiet_at: None, open_until: vec![None; files] }
+    }
+
+    /// Takes in what the latest events say about each of `files`.
+    fn note(&mut self, touched: &[Option<sys::Touch>], files: &[PathBuf], now: Instant) {
+        // Nothing closes a link, and it shows what it links to.
+        let is_link = |f: &PathBuf| std::fs::symlink_metadata(f).is_ok_and(|m| !m.is_file() || m.nlink() > 1);
+        for (i, touch) in touched.iter().enumerate() {
+            match touch {
+                Some(sys::Touch::Created) if !is_link(&files[i]) => self.open_until[i] = Some(now + WRITE_GRACE),
+                Some(_) => {
+                    self.open_until[i] = None;
+                    self.quiet_at = Some(now + RELOAD_QUIET);
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// When the reload is due, if one is.
+    fn due(&self) -> Option<Instant> {
+        self.open_until.iter().copied().max().flatten().max(self.quiet_at)
+    }
+
+    /// Whether to reload now.
+    fn take(&mut self, now: Instant) -> bool {
+        let due = self.due().is_some_and(|at| now >= at);
+        if due {
+            *self = Changes::new(self.open_until.len());
+        }
+        due
+    }
+}
+
 /// Main thread after startup: reloads the mappings and the settings on change or SIGHUP, drains on
 /// SIGTERM/SIGINT/SIGQUIT.
 struct Control<'a> {
@@ -359,7 +413,10 @@ struct Control<'a> {
     config: Config,
     mappings_text: String,
     workers: usize,
-    wakes: &'a [RawFd],
+    /// The workers' eventfds, open until the process exits: workers are woken by writing to these also after some
+    /// have drained and gone, and a descriptor closed with its worker would hand its number to the next pipe or
+    /// socket another worker opens.
+    wakes: &'a [sys::Fd],
     /// The limits in effect (the latest settings reload).
     limits: Limits,
     started: Instant,
@@ -378,22 +435,22 @@ impl Control<'_> {
         let dir = |f: &PathBuf| f.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_owned();
         let mut dirs = vec![dir(&files[0]), dir(&files[1])];
         dirs.dedup();
-        let names: Vec<&std::ffi::OsStr> = files.iter().map(|f| f.file_name().unwrap_or_default()).collect();
         let dir_refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
         let watch = sys::inotify_watch(&dir_refs)
             .inspect_err(|e| log!("cannot watch {}: {e}; reload with SIGHUP", dirs[0].display()))
             .ok();
         let watch_fd = watch.as_ref().map_or(-1, |w| w.raw());
-        let mut dirty = false;
+        let names: Vec<&std::ffi::OsStr> = files.iter().map(|f| f.file_name().unwrap_or_default()).collect();
+        let mut changes = Changes::new(files.len());
         let mut stopping = false;
         loop {
-            // Changes usually arrive as a burst of events; reload once things have been quiet for 100 ms.
-            let timeout = if dirty {
-                100
-            } else if stopping {
-                200
-            } else {
-                -1
+            let now = Instant::now();
+            let until_reload = changes.due().map(|at| at.saturating_duration_since(now).as_millis() as i32 + 1);
+            let timeout = match until_reload {
+                Some(ms) if stopping => ms.min(200),
+                Some(ms) => ms,
+                None if stopping => 200,
+                None => -1,
             };
             let status_fd = self.status.as_ref().map_or(-1, |l| l.as_raw_fd());
             let [signal_ready, watch_ready, status_ready] = sys::poll_readable([signals, watch_fd, status_fd], timeout);
@@ -414,17 +471,18 @@ impl Control<'_> {
                     } else {
                         stopping = true;
                         SHUTDOWN.store(true, Ordering::Release);
-                        for &w in self.wakes {
-                            sys::eventfd_signal(w);
+                        for w in self.wakes {
+                            sys::eventfd_signal(w.raw());
                         }
                         log!("stopped accepting; waiting for open connections to finish");
                     }
                 }
             }
             if watch_ready {
-                dirty |= sys::inotify_touched(watch_fd, &names);
-            } else if dirty && !signal_ready {
-                dirty = false;
+                changes.note(&sys::inotify_touched(watch_fd, &names), &files, Instant::now());
+            }
+            // Only once it is due, whatever else woke the loop meanwhile.
+            if changes.take(Instant::now()) {
                 self.reload(false);
             }
             // A finished worker's result holds its UDP sockets (see `Worker::run`): they all close together, here.
@@ -458,8 +516,8 @@ impl Control<'_> {
     /// Asks every worker for a snapshot (they answer on their next loop pass) and renders the merged report.
     fn status_report(&mut self, workers: &[JoinHandle<Vec<sys::Fd>>], draining: bool) -> String {
         let request = status::REQUEST.fetch_add(1, Ordering::AcqRel) + 1;
-        for &w in self.wakes {
-            sys::eventfd_signal(w);
+        for w in self.wakes {
+            sys::eventfd_signal(w.raw());
         }
         let expected = workers.iter().filter(|w| !w.is_finished()).count();
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -578,6 +636,73 @@ mod tests {
         let report = "hostroute 1.2.3, up 5m\nmappings: /etc/host route, v2/mappings, 12 names, loaded 3m ago (no failed reloads)\n";
         assert_eq!(live_mappings_path(report), Some(PathBuf::from("/etc/host route, v2/mappings")));
         assert_eq!(live_mappings_path("no such line\n"), None);
+    }
+
+    /// See `Changes`.
+    #[test]
+    fn a_file_still_being_written_is_not_reloaded() {
+        let dir = std::env::temp_dir().join(format!("hostroute-test-{}-watch", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mappings");
+        let files = [file.clone()];
+        let names = [file.file_name().unwrap()];
+        let watch = sys::inotify_watch(&[dir.as_path()]).unwrap();
+        let mut changes = Changes::new(1);
+        let now = Instant::now();
+        // Whether the events so far lead to a reload within `wait`.
+        let mut reloads = |wait: Duration| {
+            changes.note(&sys::inotify_touched(watch.raw(), &names), &files, now);
+            changes.take(now + wait)
+        };
+
+        let mut f = std::fs::File::create(&file).unwrap();
+        f.write_all(b"a.test 10.0.0.1\nb.test 10.0").unwrap();
+        assert!(!reloads(RELOAD_QUIET), "created and half written: its writer has not closed it");
+        f.write_all(b".0.2\n").unwrap();
+        drop(f);
+        assert!(reloads(RELOAD_QUIET), "written and closed");
+
+        // Replaced by rename, as the CLI and careful tools do: complete the moment it appears.
+        std::fs::write(dir.join("new"), "c.test 10.0.0.3\n").unwrap();
+        assert!(!reloads(Duration::from_secs(3600)), "another file's events");
+        std::fs::rename(dir.join("new"), &file).unwrap();
+        assert!(reloads(RELOAD_QUIET), "renamed into place");
+
+        // Removal is reported (the reload then logs it and keeps the current mappings).
+        std::fs::remove_file(&file).unwrap();
+        assert!(reloads(RELOAD_QUIET), "removed");
+
+        // Removed and written anew (`rm f; generator > f`): the removal is no reason to read the half-written file.
+        std::fs::write(&file, "a.test 10.0.0.1\n").unwrap();
+        assert!(reloads(RELOAD_QUIET));
+        std::fs::remove_file(&file).unwrap();
+        let mut f = std::fs::File::create(&file).unwrap();
+        f.write_all(b"a.test 10.0").unwrap();
+        assert!(!reloads(RELOAD_QUIET), "removed and being written anew");
+        drop(f);
+        assert!(reloads(RELOAD_QUIET), "and closed");
+        std::fs::remove_file(&file).unwrap();
+        assert!(reloads(RELOAD_QUIET));
+
+        // A link appears complete; no close follows its creation.
+        std::fs::write(dir.join("other"), "d.test 10.0.0.4\n").unwrap();
+        assert!(!reloads(Duration::from_secs(3600)));
+        std::fs::hard_link(dir.join("other"), &file).unwrap();
+        assert!(reloads(RELOAD_QUIET), "hard link");
+        std::fs::remove_file(&file).unwrap();
+        assert!(reloads(RELOAD_QUIET));
+        std::os::unix::fs::symlink(dir.join("other"), &file).unwrap();
+        assert!(reloads(RELOAD_QUIET), "symlink");
+        std::fs::remove_file(&file).unwrap();
+        assert!(reloads(RELOAD_QUIET));
+
+        // A created file that nobody closes (its writer is slow, or it is a link whose other name is gone already)
+        // is not waited for forever.
+        std::fs::hard_link(dir.join("other"), &file).unwrap();
+        std::fs::remove_file(dir.join("other")).unwrap();
+        assert!(!reloads(RELOAD_QUIET), "created, and no telling whether it is still being written");
+        assert!(reloads(WRITE_GRACE), "read as it is after a while");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -2,6 +2,9 @@
 Description=hostroute: TCP/UDP passthrough routed by TLS SNI and HTTP Host
 After=network-online.target nftables.service
 Wants=network-online.target hostroute-check.timer
+# Restarted however often it fails (see Restart below): by default systemd gives up after 5 starts within 10 s and
+# leaves the service down until someone starts it by hand.
+StartLimitIntervalSec=0
 
 [Service]
 # The routing helper changes host nftables and policy routes, so it alone runs as root ("+").
@@ -14,6 +17,7 @@ ExecStopPost=+/usr/libexec/hostroute/hostroute-routing.sh down
 # SIGTERM: stop accepting, let open connections finish. Whatever is still open after the timeout is cut.
 TimeoutStopSec=60
 Restart=on-failure
+RestartSec=1
 LimitNOFILE=1048576
 
 # The daemon runs as a throwaway unprivileged user with exactly two capabilities: CAP_NET_ADMIN for transparent

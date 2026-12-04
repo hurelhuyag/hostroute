@@ -198,6 +198,12 @@ pub fn udp_flow_backend(client: SocketAddr, target: SocketAddr) -> io::Result<(F
     Ok((fd, transparent))
 }
 
+/// Gives the peer of `fd` this long to take what is sent to it: if it acknowledges nothing of it for `timeout`
+/// (it is gone, or it keeps its receive window shut), the kernel fails the connection (TCP_USER_TIMEOUT).
+pub fn tcp_user_timeout(fd: RawFd, timeout: std::time::Duration) {
+    let _ = set_opt(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, timeout.as_millis() as libc::c_uint);
+}
+
 pub fn tune_tcp(fd: RawFd) {
     let _ = set_opt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1 as c_int);
     let _ = set_opt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1 as c_int);
@@ -470,7 +476,7 @@ pub fn inotify_watch(dirs: &[&Path]) -> io::Result<Fd> {
     let fd = Fd(cvt(unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) })?);
     // Deletion and renaming away are watched too, only so they get logged: the current settings stay in effect
     // until the file is back (a missing file is an admin's mistake, not a request to drop every route).
-    let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM;
+    let mask = COMPLETE | libc::IN_CREATE;
     for dir in dirs {
         let mut path = dir.as_os_str().as_bytes().to_vec();
         path.push(0);
@@ -479,11 +485,23 @@ pub fn inotify_watch(dirs: &[&Path]) -> io::Result<Fd> {
     Ok(fd)
 }
 
-/// Drains pending inotify events; true if any of them concern one of `names`.
-pub fn inotify_touched(fd: RawFd, names: &[&OsStr]) -> bool {
+/// Events after which a file's content is whole, or gone.
+const COMPLETE: u32 = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_DELETE | libc::IN_MOVED_FROM;
+
+/// What an inotify event says of a watched file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Touch {
+    /// Written and closed, renamed into place, renamed away or deleted: its content is whole, or gone.
+    Settled,
+    /// Created: by a writer that has yet to close it (that close is reported as `Settled`), or as a link.
+    Created,
+}
+
+/// Drains pending inotify events; for each of `names`, what the last event about it says.
+pub fn inotify_touched(fd: RawFd, names: &[&OsStr]) -> Vec<Option<Touch>> {
     const HEADER: usize = size_of::<libc::inotify_event>();
     let mut buf = [0u8; 4096];
-    let mut hit = false;
+    let mut last = vec![None; names.len()];
     while let Ok(n) = read(fd, &mut buf) {
         if n == 0 {
             break;
@@ -493,11 +511,13 @@ pub fn inotify_touched(fd: RawFd, names: &[&OsStr]) -> bool {
             let ev = unsafe { (buf.as_ptr().add(off) as *const libc::inotify_event).read_unaligned() };
             let raw = &buf[off + HEADER..(off + HEADER + ev.len as usize).min(n)];
             let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-            hit |= names.iter().any(|name| &raw[..end] == name.as_bytes());
+            if let Some(i) = names.iter().position(|name| &raw[..end] == name.as_bytes()) {
+                last[i] = Some(if ev.mask & COMPLETE != 0 { Touch::Settled } else { Touch::Created });
+            }
             off += HEADER + ev.len as usize;
         }
     }
-    hit
+    last
 }
 
 /// Waits for readability on `fds` (negative entries are ignored); returns which are readable.

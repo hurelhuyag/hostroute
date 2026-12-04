@@ -61,7 +61,9 @@ hostroute remove api.example.com 10.0.50.3 8080 8443 # refuses if it maps somewh
 hostroute ls
 ```
 
-You can also edit the file by hand. The running proxy reloads it on every change (inotify) or on `SIGHUP`.
+You can also edit the file by hand. The running proxy reloads it on every change (inotify) or on `SIGHUP`: once
+the program writing it has closed it or renamed it into place, so that a file is not read half written (a new
+file left open for more than 2 s is read as it is).
 A file that fails to parse is rejected with a log line and the previous mappings stay in effect. So is a deleted
 file: the proxy logs it and keeps routing with the current mappings until the file is back. **To withdraw routes
 in an emergency,** remove their lines (`hostroute remove DOMAIN`), or empty the file to withdraw them all
@@ -130,6 +132,7 @@ refuse rather than edit a file that routes nothing yet.
   line, and the current settings stay. Every start and reload logs the limits in effect and the most memory they
   allow.
 - **Stopping:** `SIGTERM` stops accepting and exits once open connections finish.
+- **Failing:** should the proxy ever die, systemd starts it again after a second, however often that happens.
 
 ### Network requirements
 
@@ -308,7 +311,10 @@ keep it. A peer that vanishes is detected by TCP keepalive after about 7 minutes
   get through. Until a flow is confirmed, its backend's packets reach the client only up to three times the bytes
   the client sent (QUIC's anti-amplification rule, RFC 9000 §8.1), so a spoofed Initial cannot turn the proxy's
   address into a reflector. Compliant QUIC servers, nginx included, stay within this on their own; it only stops
-  one that does not, and `hostroute status` shows the bytes it held back.
+  one that does not, and `hostroute status` shows the bytes it held back. A spoofed Initial cannot take a
+  connection away either: a confirmed flow keeps its client's address and packets whatever Initials arrive from
+  that address. A new connection from it (a reused port) is served beside the old one and takes the address over
+  when it is confirmed itself.
 - **Exhaustion:** each worker gets an equal share of the file descriptor limit (`LimitNOFILE`). At its share it
   resets new connections and drops new QUIC flows, and logs that it is at the limit. A connection is refused at
   the door; it never fails halfway because a pipe or backend socket could not be opened.
@@ -460,6 +466,17 @@ failed, which monitoring sees. It needs the `openssl` command, and costs one TLS
 
 - QUIC connection migration (the client changing IP or port mid-connection) is not followed. The client falls
   back to a new connection.
+- **One QUIC connection per client address at a time.** A client that runs two connections from one UDP socket
+  keeps only one of them: while the first is in use the second's packets are dropped, and once the second is
+  established the first ends. Browsers and common HTTP/3 clients open a socket per connection.
+- **Backends must use QUIC connection IDs** (not zero-length ones), as nginx, Caddy, HAProxy and the common QUIC
+  libraries do by default. The proxy tells a client's connections apart, and a real client from a spoofed
+  address, by the ID the backend chose. QUIC to a backend without one is not relayed beyond the first packets,
+  and its clients fall back to TCP. A client's first packet must likewise carry an ID of at least 8 bytes, as
+  QUIC requires; shorter ones are dropped.
+- **UDP source addresses are taken as they arrive**, and the backend sees them as the client's. Packets from
+  outside claiming one of your own internal addresses as source are a matter for the firewall or router in front
+  (ingress filtering, reverse-path filtering), like every spoofed packet.
 - HTTP/2 over cleartext with prior knowledge (`h2c`) has no Host header and goes to `*`.
 - **Routing is decided once per connection**, by its first request or TLS handshake; later requests on the same
   connection go to the same backend whatever their `Host`. Browsers never reuse an HTTP/1.1 connection for
@@ -487,7 +504,7 @@ failed, which monitoring sees. It needs the `openssl` command, and costs one TLS
 cargo test                    # unit tests and mutation fuzzing of every parser (FUZZ_SCALE=300 for a deep run)
 tests/e2e/run.sh              # Docker (privileged): real namespaces, nftables, TLS/HTTP/QUIC/IPv6, reload, drain
 tests/e2e/run.sh torture      # attacks under load, with socket and exact live-heap leak checks
-tests/e2e/run.sh systemd      # the shipped unit under a real systemd: unprivileged, sandboxed, reload, stop
+tests/e2e/run.sh systemd      # the shipped unit under a real systemd: unprivileged, sandboxed, reload, crashes
 tests/bench/run.sh            # benchmark against nginx and HAProxy (see Benchmark)
 tests/packages.sh DIST        # the built .deb and .rpm, installed with apt and dnf on clean systems (on release)
 ```

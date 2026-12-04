@@ -20,13 +20,15 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::mapping::{Proto, Table};
+use crate::mapping::{Proto, Table, valid_name};
 
 /// Per backend connection, handshake included.
 const TIMEOUT: Duration = Duration::from_secs(5);
 const PARALLEL: usize = 8;
 /// A wildcard mapping `*.suffix` is checked as `hostroute-check.suffix`: a name under it no other mapping takes.
 const PROBE_LABEL: &str = "hostroute-check";
+/// Bytes kept of a command's output (a certificate and the handshake summary are a few KB).
+const MAX_OUTPUT: usize = 1 << 20;
 /// Names listed per item in a message before the rest are counted.
 const LIST: usize = 10;
 
@@ -143,22 +145,28 @@ fn fetch(backend: SocketAddr, sni: &str) -> Result<Option<Cert>, String> {
 }
 
 /// Runs `openssl ARGS` with `input` on stdin (closed at once otherwise, so `s_client` ends after the handshake),
-/// killed after `TIMEOUT`; returns its stdout.
+/// killed after `TIMEOUT`; returns its stdout, the first `MAX_OUTPUT` bytes of it.
 fn openssl(args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
-    let mut child = Command::new("openssl")
+    command("openssl", args, input)
+}
+
+fn command(program: &str, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
+    let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("openssl: {e}"))?;
+        .map_err(|e| format!("{program}: {e}"))?;
     if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
         let _ = stdin.write_all(input);
     }
     let mut stdout = child.stdout.take().expect("piped");
     let reader = std::thread::spawn(move || {
         let mut out = Vec::new();
-        let _ = stdout.read_to_end(&mut out);
+        let _ = (&mut stdout).take(MAX_OUTPUT as u64).read_to_end(&mut out);
+        // The rest is read too, so the command is not left blocked on a full pipe, and dropped.
+        let _ = std::io::copy(&mut stdout, &mut std::io::sink());
         out
     });
     let deadline = Instant::now() + TIMEOUT;
@@ -176,16 +184,28 @@ fn openssl(args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned())
 }
 
+/// The certificate `openssl s_client` printed: the first block that starts a line of its own. (The subject and
+/// issuer it prints before are the backend's own text, and may quote anything.)
 fn pem_block(text: &str) -> Option<&str> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----\n";
     const END: &str = "-----END CERTIFICATE-----";
-    let start = text.find("-----BEGIN CERTIFICATE-----")?;
+    let start = if text.starts_with(BEGIN) { 0 } else { text.find(&format!("\n{BEGIN}"))? + 1 };
     let end = start + text[start..].find(END)? + END.len();
     Some(&text[start..end])
 }
 
-/// Reads `openssl x509 -noout -fingerprint -sha256 -ext subjectAltName` output.
+/// Reads `openssl x509 -noout -fingerprint -sha256 -ext subjectAltName` output. The certificate is the backend's
+/// own, so nothing in it is taken on trust: the fingerprint is the line openssl prints for it and nothing but hex,
+/// and only hostnames count as names (browsers match nothing else, and nothing else can end up in a log line).
 fn parse_x509(text: &str) -> Option<Cert> {
-    let fingerprint = text.lines().find_map(|l| l.split_once("Fingerprint=").map(|(_, f)| f.trim().to_string()))?;
+    let fingerprint = text.lines().find_map(|l| {
+        let (algorithm, hex) = l.split_once(" Fingerprint=")?;
+        let hex = hex.trim_end();
+        let valid = algorithm.eq_ignore_ascii_case("sha256")
+            && !hex.is_empty()
+            && hex.bytes().all(|b| b.is_ascii_hexdigit() || b == b':');
+        valid.then(|| hex.to_string())
+    })?;
     let mut names = Vec::new();
     let mut lines = text.lines();
     while let Some(line) = lines.next() {
@@ -194,7 +214,10 @@ fn parse_x509(text: &str) -> Option<Cert> {
         {
             for entry in list.split(',') {
                 if let Some(dns) = entry.trim().strip_prefix("DNS:") {
-                    names.push(dns.trim().trim_end_matches('.').to_ascii_lowercase());
+                    let name = dns.trim().trim_end_matches('.').to_ascii_lowercase();
+                    if valid_name(name.strip_prefix("*.").unwrap_or(&name)) {
+                        names.push(name);
+                    }
                 }
             }
         }
@@ -390,6 +413,30 @@ mod tests {
         assert!(!covers("*.host.mn", "host.mn"));
         assert!(!covers("*.host.mn", "a.b.host.mn"));
         assert!(covers("a.host.mn", "a.host.mn") && !covers("a.host.mn", "b.host.mn"));
+    }
+
+    /// Certificates are the tenants' own: what they say must not reach the log or the comparison unchecked.
+    #[test]
+    fn hostile_certificate_text_is_not_trusted() {
+        // Only hostnames count as names (a browser matches nothing else); the rest never reaches a log line.
+        let text = "sha256 Fingerprint=1F:2D\nX509v3 Subject Alternative Name: \n    DNS:ok.test, DNS:*.wild.test, \
+                    DNS:two words.test, DNS:esc\u{1b}[31m.test, DNS:*.*.test, DNS:, DNS:x.test hostroute: forged\n";
+        assert_eq!(parse_x509(text).unwrap().names, ["*.wild.test", "ok.test"]);
+        // The fingerprint is the line openssl prints for it, hex only; text inside a name is not it.
+        assert_eq!(parse_x509("sha256 Fingerprint=1F:2D\u{1b}[31m\n"), None);
+        let text = "X509v3 Subject Alternative Name: \n    DNS:a.test, URI:sha256 Fingerprint=AA:BB\nSHA256 Fingerprint=1F:2D\n";
+        assert_eq!(parse_x509(text).unwrap().fingerprint, "1F:2D");
+        // The certificate is the block openssl prints on lines of its own, not one quoted inside a subject.
+        let shown = " 0 s:CN=-----BEGIN CERTIFICATE-----AAAA-----END CERTIFICATE-----\n---\nServer certificate\n\
+                     -----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\nsubject=";
+        assert_eq!(pem_block(shown), Some("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"));
+    }
+
+    /// A backend can keep `openssl s_client` printing for the whole timeout; what is kept of it is bounded.
+    #[test]
+    fn command_output_is_capped() {
+        let out = command("head", &["-c", "3000000", "/dev/zero"], None).unwrap();
+        assert_eq!(out.len(), MAX_OUTPUT);
     }
 
     #[test]

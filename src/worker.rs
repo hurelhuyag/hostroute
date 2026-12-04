@@ -5,6 +5,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
+use std::os::fd::RawFd;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -32,10 +33,11 @@ pub fn install_limits(limits: Limits) {
 pub const UDP_PENDING_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time a new QUIC flow gets to prove its client receives the backend's packets (see udp.rs).
 pub const UDP_UNCONFIRMED_TIMEOUT: Duration = Duration::from_secs(10);
-/// A client Initial for a connection unknown to its flow replaces an established flow that has been this quiet: the
+/// A client Initial for a connection unknown to its flow is taken up once that flow has been this quiet: the
 /// client's address was handed to a new connection (port reuse by the client's OS or a NAT). Until then such packets
-/// are dropped, never relayed to the old flow's backend (the client resends its Initial), so a spoofed Initial cannot
-/// cut a live connection either.
+/// are dropped, never relayed to the old flow's backend (the client resends its Initial). What "taken up" means
+/// depends on the old flow (see `Worker::superseded` in udp.rs): one whose client proved its address is never
+/// removed for an Initial, which anyone can send from a spoofed address.
 pub const UDP_REUSE_QUIET: Duration = Duration::from_secs(2);
 /// While draining, a flow this quiet is taken to be finished: QUIC's close is encrypted, so silence is all we see.
 pub const UDP_DRAIN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -82,7 +84,9 @@ pub enum Entry {
     UdpListen(Listener),
     Tcp(Box<Conn>),
     Udp(Box<Flow>),
-    Wake(Fd),
+    /// The eventfd the control thread wakes this worker through. The control thread owns it, and keeps it open
+    /// after the worker is gone: it writes to it by number, which must never come to name anything else.
+    Wake(RawFd),
 }
 
 /// Timeouts of one duration per queue. Entries hold their start, not their deadline, and are pushed in start order;
@@ -99,6 +103,8 @@ pub struct Worker {
     pub table: mapping::Cached,
     pub pipes: PipePool,
     pub flows: HashMap<(SocketAddr, SocketAddr), (usize, u32)>,
+    /// New connections from addresses whose flow in `flows` still stands (see `Worker::challenge` in udp.rs).
+    pub challengers: HashMap<(SocketAddr, SocketAddr), (usize, u32)>,
     pub buf: Vec<u8>,
     pub handshake_timers: Timers,
     pub pending_timers: Timers,
@@ -137,7 +143,7 @@ impl Worker {
     pub fn new(
         tcp: Vec<(Fd, Proto)>,
         udp: Vec<Fd>,
-        wake: Fd,
+        wake: RawFd,
         fd_budget: usize,
         limits: Limits,
         status_tx: Sender<Snapshot>,
@@ -149,6 +155,7 @@ impl Worker {
             table: mapping::Cached::new(),
             pipes: PipePool::default(),
             flows: HashMap::new(),
+            challengers: HashMap::new(),
             buf: vec![0; 65536],
             handshake_timers: Timers::new(),
             pending_timers: Timers::new(),
@@ -189,9 +196,8 @@ impl Worker {
             w.ep.add(raw, sys::EV_R, token(idx, generation, 0))?;
             w.listeners.push(idx);
         }
-        let raw = wake.raw();
         let (idx, generation) = w.slab.insert(Entry::Wake(wake));
-        w.ep.add(raw, sys::EV_R, token(idx, generation, 0))?;
+        w.ep.add(wake, sys::EV_R, token(idx, generation, 0))?;
         Ok(w)
     }
 
@@ -265,7 +271,7 @@ impl Worker {
         let kind = match self.slab.get_mut(idx, generation) {
             None => return,
             Some(Entry::Wake(fd)) => {
-                sys::eventfd_clear(fd.raw());
+                sys::eventfd_clear(*fd);
                 0
             }
             Some(Entry::TcpListen(_)) => 1,
@@ -287,6 +293,10 @@ impl Worker {
     /// TCP listeners close; UDP listeners stay open because existing QUIC flows still arrive through them (new
     /// flows are refused while draining).
     fn drain(&mut self) {
+        // Every wake-up while stopping lands here (a status request wakes all workers): once is enough.
+        if self.draining {
+            return;
+        }
         let slab = &mut self.slab;
         self.listeners.retain(|&idx| {
             if matches!(slab.get(idx, 0), Some(Entry::TcpListen(_))) {
@@ -296,7 +306,7 @@ impl Worker {
             true
         });
         self.draining = true;
-        for &(idx, generation) in self.flows.values() {
+        for &(idx, generation) in self.flows.values().chain(self.challengers.values()) {
             self.idle_timers.push(Reverse((self.now + UDP_DRAIN_IDLE_TIMEOUT, idx, generation)));
         }
     }
@@ -367,7 +377,8 @@ impl Worker {
         Snapshot { request, stats, gauges }
     }
 
-    /// File descriptors held now: listeners, epoll and eventfd, connections, flows, pipes.
+    /// File descriptors held now: listeners, epoll and (held for it by the control thread) eventfd, connections,
+    /// flows, pipes.
     pub fn fds_in_use(&self) -> usize {
         let udp_flows = self.active - self.tcp_conns;
         self.listeners.len() + 2 + 2 * self.tcp_conns + udp_flows + self.pipes.fds()
@@ -431,6 +442,37 @@ mod tests {
         rearmed.reverse(); // earliest first
         let due: Vec<_> = rearmed.iter().map(|Reverse((at, i, _))| (*i, at.duration_since(t0).as_secs())).collect();
         assert_eq!(due, [(0, 60), (1, 160)]);
+    }
+
+    fn idle_worker(wake: RawFd) -> Worker {
+        Worker::new(Vec::new(), Vec::new(), wake, 64, Limits::default(), std::sync::mpsc::channel().0).unwrap()
+    }
+
+    /// The control thread wakes every worker through its eventfd for as long as the process runs, also workers that
+    /// have drained and exited. A descriptor closed with its worker would hand its number to the next pipe or socket
+    /// another worker opens, and the wake-up's eight bytes would land in a tenant's stream.
+    #[test]
+    fn a_finished_worker_leaves_its_wake_descriptor_open() {
+        let wake = sys::eventfd().unwrap();
+        let raw = wake.raw();
+        let mut w = idle_worker(raw);
+        w.drain();
+        sys::eventfd_signal(raw); // so the loop's first pass does not wait
+        drop(w.run());
+        sys::eventfd_signal(raw);
+        let mut count = 0u64;
+        let n = unsafe { libc::read(raw, &mut count as *mut u64 as *mut libc::c_void, 8) };
+        assert_eq!((n, count), (8, 1), "the wake descriptor went away with its worker");
+    }
+
+    #[test]
+    fn draining_again_queues_no_more_idle_checks() {
+        let wake = sys::eventfd().unwrap();
+        let mut w = idle_worker(wake.raw());
+        w.flows.insert(("[::1]:1000".parse().unwrap(), "[::1]:443".parse().unwrap()), (7, 0));
+        w.drain();
+        w.drain(); // every later wake-up while stopping (a status request) lands here again
+        assert_eq!(w.idle_timers.len(), 1);
     }
 
     #[test]

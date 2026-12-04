@@ -57,6 +57,22 @@ check "certificate check fails on a certificate shared across backends" "failed"
 journalctl -u hostroute-check --no-pager | grep -q "unsupported config: same TLS certificate (sha256 .*) on different backends: .*www.example.test → 10.10.0.5:443; api.example.test → 10.10.0.6:8443" \
     && pass "certificate check logs the shared certificate" || { fail "certificate check logs the shared certificate"; journalctl -u hostroute-check --no-pager | tail -5; }
 
+# Nobody watches this service: however often it dies, systemd must start it again, never give up on it (as it does
+# by default after 5 starts within 10 s, leaving every tenant down until someone logs in).
+for _ in $(seq 7); do
+    PID=$(systemctl show -p MainPID --value hostroute)
+    [ "$PID" != 0 ] && kill -ABRT "$PID"
+    for _ in $(seq 50); do
+        NEW=$(systemctl show -p MainPID --value hostroute)
+        [ "$NEW" != 0 ] && [ "$NEW" != "$PID" ] && break
+        systemctl is-failed -q hostroute && break
+        sleep 0.1
+    done
+done
+for _ in $(seq 50); do journalctl -u hostroute --since -3s | grep -q listening && break; sleep 0.1; done
+check "service is restarted after 7 crashes in a row" "active" systemctl is-active hostroute
+check "and serves again" "peer=198.51.100.2 backend=10.10.0.5:443" in_client $CURL https://www.example.test/
+
 systemctl stop hostroute
 check "service stops" "inactive" systemctl is-active hostroute
 check "routing removed by ExecStopPost" "0" sh -c "nft list tables | grep -c 'inet hostroute'"
