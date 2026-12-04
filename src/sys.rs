@@ -158,6 +158,9 @@ pub fn tcp_listener(addr: &SocketAddr, cpu: usize) -> io::Result<Fd> {
     // Only wake us once the client has sent its first bytes (ClientHello / request line).
     let _ = set_opt(raw, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, 10 as c_int);
     let _ = set_opt(raw, libc::IPPROTO_TCP, libc::TCP_FASTOPEN, 4096 as c_int);
+    // For the connections accepted here: the kernel copies these options to each, which saves setting them
+    // (five system calls) on every one.
+    tune_tcp(raw);
     cvt(unsafe { libc::listen(raw, 65535) })?;
     Ok(fd)
 }
@@ -204,6 +207,8 @@ pub fn tcp_user_timeout(fd: RawFd, timeout: std::time::Duration) {
     let _ = set_opt(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, timeout.as_millis() as libc::c_uint);
 }
 
+/// No Nagle delay, and keepalive: a peer that vanished is noticed after 300 s of silence and four probes 30 s apart.
+/// Set on backend sockets and on listeners (accepted sockets inherit it).
 pub fn tune_tcp(fd: RawFd) {
     let _ = set_opt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1 as c_int);
     let _ = set_opt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1 as c_int);

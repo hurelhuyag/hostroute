@@ -89,7 +89,9 @@ backend www
 EOF
 
 echo "www.example.test 10.10.0.5" > $B/mappings
-printf 'mappings = %s\ntls = 0.0.0.0:443\n' $B/mappings > $B/hostroute.conf
+mkdir -p -m 700 $B/run
+printf 'mappings = %s\ntls = 0.0.0.0:443\nudp = 0.0.0.0:443\nstatus-socket = %s\n' $B/mappings $B/run/status.sock \
+    > $B/hostroute.conf
 
 start_proxy() {
     case $1 in
@@ -132,13 +134,42 @@ wrk_run() { # target, wrk args...
     ip netns exec client taskset -c $LOAD_CPUS wrk "$@" 2>&1
 }
 to_bytes() { # "1.23GB" -> bytes
-    awk -v v="$1" 'BEGIN{n=v+0; u=v; gsub(/[0-9.]/,"",u); m=1; if(u=="KB")m=1024; if(u=="MB")m=1048576; if(u=="GB")m=1073741824; printf "%.0f", n*m}'
+    awk -v v="$1" 'BEGIN{n=v+0; u=v; gsub(/[0-9.]/,"",u); m=1; if(u=="KB")m=1024; if(u=="MB")m=1048576; if(u=="GB")m=1073741824; if(u=="TB")m=1099511627776; printf "%.0f", n*m}'
 }
 
 declare -A R
 TARGETS=${TARGETS:-direct hostroute haproxy nginx}
-TESTS=${TESTS:-keepalive connections bulk single idle}
+TESTS=${TESTS:-keepalive connections bulk single idle quic}
 want() { [[ " $TESTS " == *" $1 "* ]]; }
+
+# QUIC: only hostroute routes it by SNI, so there is nothing to compare with. The load is QUIC-shaped datagrams
+# (see quic.py), echoed by the origin, so both directions are loaded alike; what the proxy relayed is read from
+# its own status report (the load generator and the origin may each drop what they cannot take).
+if want quic; then
+    ip netns exec backend taskset -c $ORIGIN_CPUS python3 /work/tests/bench/quic.py origin 10.10.0.5 $((REST / 2)) \
+        > $B/quic-origin.log 2>&1 &
+    for _ in $(seq 50); do grep -q ready $B/quic-origin.log && break; sleep 0.1; done
+fi
+quic_relayed() { # bytes relayed for the origin, both directions, as the proxy counts them
+    $BIN status -c $B/hostroute.conf | awk '$1=="10.10.0.5:443"{print $5 $6, $7 $8}' | while read -r up down; do
+        echo $(($(to_bytes "$up") + $(to_bytes "$down")))
+    done
+}
+quic_run() { # name, flows per process, datagram size, datagrams per send: restarts the proxy, so its counts start at 0
+    stop_proxy hostroute
+    start_proxy hostroute
+    local c0 c1 bytes
+    c0=$(cpu_ticks hostroute)
+    ip netns exec client taskset -c $LOAD_CPUS python3 /work/tests/bench/quic.py load 198.51.100.1 www.example.test \
+        $((REST / 2)) "$2" "$3" "$4" "$DURATION" || echo "quic load failed"
+    c1=$(cpu_ticks hostroute)
+    bytes=$(quic_relayed)
+    add quic,$1,dgrams "$(awk -v b="$bytes" -v s="$3" -v d="$DURATION" 'BEGIN{printf "%.0f", b/s/d}')"
+    add quic,$1,gbit "$(awk -v b="$bytes" -v d="$DURATION" 'BEGIN{printf "%.2f", b*8/d/1e9}')"
+    add quic,$1,cpu_dgrams "$(cpu_per $((c1 - c0)) $((bytes / $3)) 1000000)"
+    add quic,$1,cpu_bytes "$(cpu_per $((c1 - c0)) "$bytes" 10000000000)"
+    echo "quic $1: $bytes bytes relayed, $((c1 - c0)) cpu ticks"
+}
 ROUNDS=${ROUNDS:-3}
 HZ=$(getconf CLK_TCK)
 add() { R[$1]="${R[$1]:-} $2"; } # append one round's value
@@ -192,6 +223,14 @@ for t in $TARGETS; do
         echo "$out" | grep -E 'Transfer/sec|errors'
     fi
 
+    if want quic && [ $t = hostroute ]; then
+        # Requests and responses of many clients: single small datagrams, nothing for the kernel to batch.
+        quic_run small 64 300 1
+        # Transfers: full-size datagrams in the batches QUIC stacks send them in (GSO) and the kernel receives
+        # them in (GRO).
+        quic_run bulk 2 1200 40
+    fi
+
     if want idle && [ $round = 1 ]; then
         # Process memory for 10k connections that completed routing and sit idle. (Only meaningful where the
         # proxy touches its buffers: nginx's lazily used ones do not show in RSS.)
@@ -226,3 +265,11 @@ for t in $TARGETS; do
         "$(median $t,p99)" "$(cpu rps_cpu)" "$(median $t,cps)" "$(cpu cps_cpu)" "$(median $t,bulk)" "$(cpu bulk_cpu)" \
         "$(median $t,single)" "$rss"
 done
+if want quic && [[ " $TARGETS " == *" hostroute "* ]]; then
+    echo
+    echo "QUIC through hostroute (synthetic QUIC-shaped datagrams, both directions counted)"
+    printf "  %-58s %9s datagrams/s  %7s cpu s per 1M datagrams\n" "small: $((REST / 2 * 64)) flows of single 300-byte datagrams" \
+        "$(median quic,small,dgrams)" "$(median quic,small,cpu_dgrams)"
+    printf "  %-58s %9s Gbit/s       %7s cpu s per 10 GB\n" "bulk: $((REST / 2 * 2)) flows of 1200-byte datagrams, 40 per batch" \
+        "$(median quic,bulk,gbit)" "$(median quic,bulk,cpu_bytes)"
+fi

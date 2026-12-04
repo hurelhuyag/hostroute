@@ -165,6 +165,14 @@ then answers the caller directly over the bridge, bypassing the proxy, and the c
 for a container calling its own domain). Let tenants reach each other by their internal addresses (for example
 with internal DNS), or put tenants on separate subnets, whose replies route back through the host and the proxy.
 
+**A stateful firewall on the proxy host** (ufw, firewalld, anything that tracks connections) works; the
+end-to-end and attack tests pass behind one. It has a price: in the benchmark it added about 10% CPU per small
+request and about 20% per small QUIC datagram (bulk transfer was unaffected). And its connection table becomes the
+first thing a flood fills: every relayed connection and QUIC flow takes two entries, a spoofed packet to an open
+port one. `sysctl net.netfilter.nf_conntrack_count net.netfilter.nf_conntrack_max` shows how full it is, and the
+kernel logs `nf_conntrack: table full, dropping packet` when it overflows. A firewall in front of the host has
+neither cost.
+
 The service runs as an unprivileged dynamic user with only `CAP_NET_ADMIN` (transparent sockets) and
 `CAP_NET_BIND_SERVICE` (ports 80 and 443), sandboxed by systemd. Only the routing helper runs as root.
 
@@ -368,6 +376,11 @@ In short:
 - **Small requests:** hostroute ties nginx and uses the least CPU per request. Small reads are copied, not spliced,
   and a short read skips the extra `read()` that would only return EAGAIN.
 - **Memory:** idle connections hold no buffers and no pipes.
+- **QUIC** has no competitor to compare with, so the benchmark compares it with hostroute's own TCP numbers from
+  the same run (synthetic QUIC-shaped datagrams, both directions). Bulk datagrams, sent and received in batches
+  (GSO and GRO), cost about 1.5 times the CPU per byte of spliced TCP. A single small datagram costs about a
+  third of a small TCP request (which is several packets). Nearly all of it is the kernel's per-packet work: the
+  proxy makes 2.4 system calls per datagram.
 
 Setup, reproducible with `tests/bench/run.sh` (`PROXY_CORES`, `ROUNDS`, `DURATION`):
 - **Machine:** one Intel i7-1355U laptop (12 threads, mixed performance and efficiency cores), Linux 7.0, one

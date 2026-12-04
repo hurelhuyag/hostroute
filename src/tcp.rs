@@ -198,7 +198,6 @@ impl Worker {
                 sys::linger0(client.raw());
                 continue;
             }
-            sys::tune_tcp(client.raw());
             let raw = client.raw();
             let conn = Box::new(Conn {
                 client,
@@ -667,6 +666,30 @@ fn pump(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Accepted connections get their TCP options (no Nagle delay, keepalive and its timing) from the listener,
+    /// which the kernel copies them from: nothing is set per connection.
+    #[test]
+    fn accepted_connections_inherit_their_tcp_options() {
+        let listener = sys::tcp_listener(&"[::1]:0".parse().unwrap(), 0).unwrap();
+        let addr = SocketAddr::new("::1".parse().unwrap(), sys::local_port(listener.raw()).unwrap());
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        std::io::Write::write_all(&mut client, b"x").unwrap(); // accepted once its first bytes are in
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let accepted = loop {
+            match sys::accept(listener.raw()).unwrap() {
+                Some((fd, _)) => break fd,
+                None => assert!(Instant::now() < deadline, "no connection to accept"),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let option = |level, name| sys::get_int(accepted.raw(), level, name).unwrap();
+        assert_eq!(option(libc::IPPROTO_TCP, libc::TCP_NODELAY), 1);
+        assert_eq!(option(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 1);
+        assert_eq!(option(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE), 300);
+        assert_eq!(option(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL), 30);
+        assert_eq!(option(libc::IPPROTO_TCP, libc::TCP_KEEPCNT), 4);
+    }
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
 
