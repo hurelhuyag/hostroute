@@ -73,14 +73,24 @@ Open connections are never affected by a reload.
 
 ## Installing
 
-Releases ship `.deb` and `.rpm` packages and plain tarballs for x86_64 and aarch64. The packages need glibc 2.28
-or newer: Debian 10+, Ubuntu 20.04+, RHEL/Rocky/Alma 8+, Fedora.
+Install the latest release, or upgrade an installed one to it:
 
 ```
-sudo apt install ./hostroute_*_amd64.deb      # or: sudo dnf install ./hostroute-*.x86_64.rpm
+curl -fsSL https://raw.githubusercontent.com/hurelhuyag/hostroute/master/install.sh | sudo sh
+```
+
+It picks the `.deb` or `.rpm` for the machine (x86_64 or aarch64), checks it against the release's `SHA256SUMS`,
+and installs it with apt or dnf, which pull in its dependencies. Read [install.sh](install.sh) first if you
+prefer. Then add mappings and start the service:
+
+```
 sudo hostroute add example.com,www.example.com 10.0.50.2
 sudo systemctl enable --now hostroute
 ```
+
+Releases ship `.deb` and `.rpm` packages and plain tarballs for x86_64 and aarch64. The packages need glibc 2.28
+or newer: Debian 10+, Ubuntu 20.04+, RHEL/Rocky/Alma 8+, Fedora. To install a downloaded package yourself:
+`sudo apt install ./hostroute_*_amd64.deb` or `sudo dnf install ./hostroute-*.x86_64.rpm`.
 
 The package does not start the service by itself, because the service takes ports 80 and 443. Upgrades restart a
 running instance. `/etc/hostroute/mappings` and `/etc/hostroute/hostroute.conf` are kept across upgrades. On
@@ -521,6 +531,7 @@ tests/e2e/run.sh torture      # attacks under load, with socket and exact live-h
 tests/e2e/run.sh systemd      # the shipped unit under a real systemd: unprivileged, sandboxed, reload, crashes
 tests/bench/run.sh            # benchmark against nginx and HAProxy (see Benchmark)
 tests/packages.sh DIST        # the built .deb and .rpm, installed with apt and dnf on clean systems (on release)
+tests/install_test.sh         # install.sh against the published releases: install, upgrade, tampered download
 ```
 
 The torture suite runs, with legitimate traffic alongside each attack:

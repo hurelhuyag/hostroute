@@ -82,3 +82,9 @@ jobs:
         run: cargo test --locked --release fuzz
       - name: Torture (attacks under load, leak checks)
         run: tests/e2e/run.sh torture
+      # The README's one-line install, against the published releases, on the oldest supported systems.
+      - name: install.sh installs, upgrades, refuses a tampered download
+        env:
+          DEB_IMAGE: ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214
+          RPM_IMAGE: rockylinux:8@sha256:bb506c7fb739275cb4af329f8ff21c558af43b4398bf1bb3d93ae417dac92732
+        run: tests/install_test.sh
