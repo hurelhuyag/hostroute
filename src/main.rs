@@ -110,7 +110,11 @@ fn main() {
     };
     let result = match command.as_str() {
         "run" if rest.is_empty() => run(config),
-        "status" if rest.is_empty() => status_command(config.as_deref()),
+        "status" if rest.is_empty() => status_command(config.as_deref()).map(|report| {
+            // The terminal's width, or COLUMNS where output goes elsewhere (`watch` sets it); else every name.
+            let columns = std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok()).filter(|&c| c > 0);
+            status::fit(&report, sys::terminal_width(1).or(columns))
+        }),
         "add" if rest.len() >= 2 => file(true).and_then(|f| cli::add(&f, rest)),
         "remove" if !rest.is_empty() => file(true).and_then(|f| cli::remove(&f, rest)),
         "ls" if rest.is_empty() => file(false).and_then(|f| cli::list(&f)),

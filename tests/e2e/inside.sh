@@ -153,6 +153,13 @@ has '^  relayed +[1-9][0-9.k]* +[1-9][0-9.k]* +[1-9]' "relayed HTTP, TLS and QUI
 has '^  no mapping for the name +[1-9]' "unknown-name refusals counted"
 has '^  QUIC flows confirmed: [1-9]' "confirmed QUIC flows counted"
 has '^  10\.10\.0\.5:443 .* [0-9.]+ (MB|GB) .*example\.test' "per-backend traffic with its names (200 MB upload)"
+# Piped, every name of a backend shows; for a terminal (here: watch's COLUMNS), each row is one line cut at its width.
+has '^  10\.10\.0\.5:443 .*\*\.wild\.example\.test, example\.test, quic\.example\.test$' "piped status lists every name"
+check "status rows are cut at the terminal width" "0" \
+    sh -c "COLUMNS=110 $BIN status -c $CONF | grep '^  10\.10\.' | awk 'length > 110' | wc -l"
+check "and keep the start of their names, not the end" "2 0" \
+    sh -c "COLUMNS=110 $BIN status -c $CONF | grep '^  10\.10\.0\.5:' > /tmp/sni/narrow
+        echo \$(grep -c '  \*\.wild' /tmp/sni/narrow) \$(grep -c 'quic\.example\.test' /tmp/sni/narrow)"
 has '^  10\.10\.0\.6:8443 ' "every mapped backend listed"
 as_user() { setpriv --reuid=1000 --regid=1000 --clear-groups "$@"; }
 check "status refused to other users (socket directory)" "hostroute: /tmp/sni/run/status.sock: permission denied (run as root)" \

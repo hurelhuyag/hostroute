@@ -246,6 +246,27 @@ pub fn merge(snapshots: &[Snapshot]) -> (Stats, Gauges) {
 }
 
 /// The report `hostroute status` prints.
+/// Lays out a report from `render` for the screen it is shown on. A tab marks the rows that end in a list of names
+/// (and where it starts): like a process list in `top`, such a row stays one line, cut at `width` columns, however
+/// many names it has. Without a width (output not to a terminal) every name stays.
+pub fn fit(report: &str, width: Option<usize>) -> String {
+    let mut out = String::with_capacity(report.len());
+    for line in report.split_inclusive('\n') {
+        let Some((before, names)) = line.split_once('\t') else {
+            out.push_str(line);
+            continue;
+        };
+        let (names, newline) = names.strip_suffix('\n').map_or((names, ""), |n| (n, "\n"));
+        let row = format!("{before}  {names}");
+        match width {
+            Some(w) => out.extend(row.chars().take(w)),
+            None => out.push_str(&row),
+        }
+        out.push_str(newline);
+    }
+    out
+}
+
 pub fn render(info: &Info, stats: &Stats, g: &Gauges) -> String {
     let mut out = String::new();
     let o = &mut out;
@@ -334,7 +355,7 @@ pub fn render(info: &Info, stats: &Stats, g: &Gauges) -> String {
     }
     let _ = writeln!(
         o,
-        "  {:<28} {:>6} {:>8} {:>8} {:>10} {:>10} {:>15} {:>7}  NAMES",
+        "  {:<28} {:>6} {:>8} {:>8} {:>10} {:>10} {:>15} {:>7}\tNAMES",
         "BACKEND", "OPEN", "CONNS", "FLOWS", "TO BACKEND", "TO CLIENT", "CONNECT AVG/MAX", "FAILED"
     );
     let empty = Backend::default();
@@ -344,14 +365,11 @@ pub fn render(info: &Info, stats: &Stats, g: &Gauges) -> String {
             Some(avg) => format!("{}/{}", ms(avg), ms(b.connect_us_max)),
             None => "-".to_string(),
         };
-        let names = match info.names.get(&addr) {
-            Some(n) if n.len() > 3 => format!("{}, +{} more", n[..3].join(", "), n.len() - 3),
-            Some(n) => n.join(", "),
-            None => "(no longer mapped)".to_string(),
-        };
+        // All of them: `fit` shortens the list to the terminal of whoever asked.
+        let names = info.names.get(&addr).map_or_else(|| "(no longer mapped)".to_string(), |n| n.join(", "));
         let _ = writeln!(
             o,
-            "  {:<28} {:>6} {:>8} {:>8} {:>10} {:>10} {:>15} {:>7}  {names}",
+            "  {:<28} {:>6} {:>8} {:>8} {:>10} {:>10} {:>15} {:>7}\t{names}",
             addr.to_string(),
             count(b.open + b.open_flows),
             count(b.conns),
@@ -478,19 +496,19 @@ mod tests {
             reload_failures: 1,
             limits: "8192 handshaking connections".into(),
             names: BTreeMap::from([
-                (addr("10.0.0.1:443"), vec!["a.test".into(), "b.test".into()]),
+                (addr("10.0.0.1:443"), vec!["a.test".into(), "b.test".into(), "c.test".into(), "d.test".into()]),
                 (addr("10.0.0.3:443"), vec!["idle.test".into()]),
             ]),
         };
         let report = render(&info, &stats, &gauges);
         for expected in [
             "hostroute 1.2.3, up 1h 1m, 2 workers",
-            "3 names, loaded 1m 0s ago (1 failed reload since start)",
+            "5 names, loaded 1m 0s ago (1 failed reload since start)",
             "6 relaying, 0 handshaking",
             "40 of 200 in use (20.0%)",
             "no mapping for the name",
             "10.0.0.1:443",
-            "a.test, b.test",
+            "\ta.test, b.test, c.test, d.test\n",
             "idle.test",
             "(no longer mapped)",
             "10.0.0.2:443                 2 refused",
@@ -506,5 +524,29 @@ mod tests {
         // Mapped backends without traffic are listed too, with no connect time.
         let idle = report.lines().find(|l| l.contains("idle.test")).unwrap();
         assert!(idle.contains(" - "), "{idle}");
+        // Shown in a terminal, the names column starts where its heading does, and a row is cut at its width.
+        let shown = fit(&report, Some(120));
+        let heading = shown.lines().find(|l| l.contains("NAMES")).unwrap();
+        let row = shown.lines().find(|l| l.contains("a.test")).unwrap();
+        assert_eq!(heading.find("NAMES"), row.find("a.test"), "\n{heading}\n{row}");
+        assert!(row.len() == 120 && row.ends_with("a.test, b.test, c"), "{row}");
+        assert!(!shown.contains('\t'));
+        // Lines without names are never cut.
+        assert!(shown.contains("limits: 8192 handshaking connections"));
+    }
+
+    #[test]
+    fn rows_with_names_are_cut_at_the_terminal_width() {
+        let row = "  10.0.0.1:443   5\tlonger-name.test, b.test, c.test\n";
+        let full = "  10.0.0.1:443   5  longer-name.test, b.test, c.test\n";
+        // Not a terminal, or room enough: the whole row.
+        assert_eq!(fit(row, None), full);
+        assert_eq!(fit(row, Some(full.len() - 1)), full);
+        // A narrower terminal: one line, cut at its edge, as top does.
+        assert_eq!(fit(row, Some(30)), "  10.0.0.1:443   5  longer-nam\n");
+        assert_eq!(fit(row, Some(10)), "  10.0.0.1\n");
+        // Other lines are left whole.
+        let other = "limits: a long line that the terminal will wrap\n";
+        assert_eq!(fit(other, Some(10)), other);
     }
 }

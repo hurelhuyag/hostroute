@@ -447,7 +447,9 @@ Backend connect failures, since start
 - **Refusals and drops** are listed by reason, so a wave of unknown names, a slowloris flood or a failing backend
   shows up by name.
 - **Per backend** (one row per address, with the names mapped to it): open connections and flows, totals, traffic
-  each way, how long the backend took to accept (average and slowest), and connect failures by kind.
+  each way, how long the backend took to accept (average and slowest), and connect failures by kind. In a terminal
+  a row stays one line, cut at the screen's edge like a process list in `top`; piped or redirected, it lists every
+  name. To keep it on screen and refreshing, use `sudo watch -n 2 hostroute status`.
 - **Per request numbers** (status codes, URLs, response times) are not available: hostroute never reads past the
   first request, and the rest is inside TLS. Those belong to the backends' own logs.
 

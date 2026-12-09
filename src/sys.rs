@@ -241,6 +241,13 @@ pub fn local_port(fd: RawFd) -> io::Result<u16> {
     from_sockaddr(&ss).map(|a| a.port()).ok_or_else(|| io::Error::from_raw_os_error(libc::EAFNOSUPPORT))
 }
 
+/// The width of the terminal `fd` is, in columns; None if it is not one.
+pub fn terminal_width(fd: RawFd) -> Option<usize> {
+    let mut size: libc::winsize = unsafe { zeroed() };
+    let ok = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut size) } == 0;
+    (ok && size.ws_col > 0).then_some(size.ws_col as usize)
+}
+
 /// The user id of the process at the other end of a Unix socket (SO_PEERCRED).
 pub fn peer_uid(fd: RawFd) -> io::Result<u32> {
     let mut cred: libc::ucred = unsafe { zeroed() };
