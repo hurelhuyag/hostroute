@@ -2,6 +2,10 @@
 Description=hostroute: hourly backend certificate check
 # Started by hostroute.service (Wants=) and stopped with it.
 PartOf=hostroute.service
+# So it is restarted with the service each time systemd restarts that, however often (see StartLimitIntervalSec
+# there). With the default limit (5 starts in 10 s) a crash loop the service survives would leave this timer
+# failed, and the hourly check off.
+StartLimitIntervalSec=0
 
 [Timer]
 OnActiveSec=1min

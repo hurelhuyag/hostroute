@@ -151,6 +151,7 @@ addressed to client IPs to the proxy's sockets instead of forwarding them. It ch
 |---|---|
 | nftables table `inet hostroute`: packets that belong to one of the proxy's transparent sockets get mark `0x4852` | only packets for the proxy's own connections; other traffic, including traffic forwarded to and from containers, is not touched |
 | policy rule `fwmark 0x4852 lookup 18514`, and table `18514` routing everything to the local stack (IPv4 and IPv6) | only packets carrying that mark |
+| systemd-networkd setting `ManageForeignRoutingPolicyRules=no` (installed by the package as `/usr/lib/systemd/networkd.conf.d/hostroute.conf`; networkd is restarted once on install, where it runs) | networkd otherwise deletes every routing rule it did not create each time it starts (an update restarts it) or reconfigures a link (`netplan apply`): the rule above would go, and every site with it. With this, networkd leaves rules it did not create alone, any program's, not only hostroute's |
 | sysctl `net.ipv4.tcp_migrate_req = 1` (kernel 5.14+; covers IPv6 too) | every program on the host that shares a port through `SO_REUSEPORT`: when one of its listeners closes, connections still queued on it move to another listener instead of being reset |
 
 On stop it removes the table, the rule and table `18514`, and leaves `tcp_migrate_req` on. All of this lives in

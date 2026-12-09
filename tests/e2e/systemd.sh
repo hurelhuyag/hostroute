@@ -8,12 +8,20 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj 
     -keyout /tmp/sni/key.pem -out /tmp/sni/cert.pem 2> /dev/null
 ip netns exec backend python3 /work/tests/e2e/backend.py /tmp/sni/cert.pem /tmp/sni/key.pem > /tmp/sni/backend.log 2>&1 &
 sh /work/contrib/hostroute-routing.sh down # the unit must set routing up itself
+# As on a netplan host: systemd-networkd already runs, managing a link, when hostroute is installed.
+ip link add nd0 type dummy
+mkdir -p /run/systemd/network
+printf '[Match]\nName=nd0\n\n[Network]\nAddress=192.0.2.1/24\n' > /run/systemd/network/10-test-nd0.network
+systemctl restart systemd-networkd
+for _ in $(seq 50); do networkctl status nd0 2> /dev/null | grep -q 'State: routable' && break; sleep 0.1; done
 
 install -Dm755 /work/target/release/hostroute /usr/bin/hostroute
 install -Dm755 /work/contrib/hostroute-routing.sh /usr/libexec/hostroute/hostroute-routing.sh
 install -Dm644 /work/contrib/hostroute.service /usr/lib/systemd/system/hostroute.service
 install -Dm644 /work/contrib/hostroute-check.service /usr/lib/systemd/system/hostroute-check.service
 install -Dm644 /work/contrib/hostroute-check.timer /usr/lib/systemd/system/hostroute-check.timer
+install -Dm644 /work/contrib/hostroute-networkd.conf /usr/lib/systemd/networkd.conf.d/hostroute.conf
+sh /work/packaging/postinstall.sh > /dev/null
 install -Dm644 /work/packaging/mappings /etc/hostroute/mappings
 install -Dm644 /work/packaging/hostroute.conf /etc/hostroute/hostroute.conf
 hostroute add www.example.test,quic.example.test 10.10.0.5 > /dev/null
@@ -49,6 +57,18 @@ systemctl reload hostroute
 sleep 0.5
 check "systemctl reload re-reads the mappings" "$((before + 1))" sh -c "journalctl -u hostroute | grep -c 'reloaded 3 mappings'"
 
+# systemd-networkd deletes routing rules it did not create when it starts (an update restarts it) and when it
+# reconfigures a link (`netplan apply`). Without the policy rule, replies of every backend are forwarded away instead
+# of reaching the proxy: all sites down, silently. Both, under the running service, with networkd as installed.
+check "networkd manages a link (as on a netplan host)" "1" sh -c "networkctl status nd0 | grep -c 'State: routable'"
+networkctl reconfigure nd0
+sleep 1
+check "routing rule survives networkd reconfiguring a link" "1" sh -c "ip -4 rule | grep -c 'fwmark 0x4852 lookup 18514'"
+systemctl restart systemd-networkd
+for _ in $(seq 50); do networkctl status nd0 2> /dev/null | grep -q 'State: routable' && break; sleep 0.1; done
+check "routing rule survives a networkd restart" "1" sh -c "ip -4 rule | grep -c 'fwmark 0x4852 lookup 18514'"
+check "and backends are reachable after both" "peer=198.51.100.2 backend=10.10.0.5:443" in_client $CURL https://www.example.test/
+
 # The certificate check: started with the service, sandboxed without capabilities. Both backends now present the
 # one test certificate (*.example.test), so it must report it and fail.
 check "certificate check timer runs with the service" "active" systemctl is-active hostroute-check.timer
@@ -72,6 +92,11 @@ done
 for _ in $(seq 50); do journalctl -u hostroute --since -3s | grep -q listening && break; sleep 0.1; done
 check "service is restarted after 7 crashes in a row" "active" systemctl is-active hostroute
 check "and serves again" "peer=198.51.100.2 backend=10.10.0.5:443" in_client $CURL https://www.example.test/
+# The certificate check timer is restarted with the service each time: it must never hit a start limit (which
+# would leave it failed, and the hourly check off, after the service itself recovered).
+check "certificate check timer never hits a start limit" "0" \
+    sh -c "journalctl -u hostroute-check.timer --no-pager | grep -c 'start-limit-hit'"
+check "certificate check timer runs again after the crashes" "active" systemctl is-active hostroute-check.timer
 
 systemctl stop hostroute
 check "service stops" "inactive" systemctl is-active hostroute
