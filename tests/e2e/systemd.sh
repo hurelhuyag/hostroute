@@ -37,6 +37,7 @@ read -r _ uid _ < <(grep '^Uid:' /proc/$PID/status)
 check "effective capabilities are exactly NET_ADMIN + NET_BIND_SERVICE" "0000000000001400" \
     awk '/^CapEff:/{print $2}' /proc/$PID/status
 check "routing set up by ExecStartPre" "1" sh -c "nft list tables | grep -c 'inet hostroute'"
+check "source ports of finished connections are reusable (ExecStartPre)" "1" sysctl -n net.ipv4.tcp_tw_reuse
 
 CURL="curl -sk --max-time 10 --resolve www.example.test:443:198.51.100.1"
 check "transparent TLS through the sandboxed service" "peer=198.51.100.2 backend=10.10.0.5:443" \

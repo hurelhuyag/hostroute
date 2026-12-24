@@ -163,12 +163,13 @@ addressed to client IPs to the proxy's sockets instead of forwarding them. It ch
 | policy rule `fwmark 0x4852 lookup 18514`, and table `18514` routing everything to the local stack (IPv4 and IPv6) | only packets carrying that mark |
 | systemd-networkd setting `ManageForeignRoutingPolicyRules=no` (installed by the package as `/usr/lib/systemd/networkd.conf.d/hostroute.conf`; networkd is restarted once on install, where it runs) | networkd otherwise deletes every routing rule it did not create each time it starts (an update restarts it) or reconfigures a link (`netplan apply`): the rule above would go, and every site with it. With this, networkd leaves rules it did not create alone, any program's, not only hostroute's |
 | sysctl `net.ipv4.tcp_migrate_req = 1` (kernel 5.14+; covers IPv6 too) | every program on the host that shares a port through `SO_REUSEPORT`: when one of its listeners closes, connections still queued on it move to another listener instead of being reset |
+| sysctl `net.ipv4.tcp_tw_reuse = 1` (covers IPv6 too) | TCP connections the host itself opens: the source port of one that ended can be used again after a second instead of a minute. The proxy connects to a backend from the client's IP, so without this one busy client address (CGNAT, a load test) runs out of ports at about 470 new connections a second to one backend, and is refused |
 
-On stop it removes the table, the rule and table `18514`, and leaves `tcp_migrate_req` on. All of this lives in
+On stop it removes the table, the rule and table `18514`, and leaves the two sysctls on. All of this lives in
 the host's network stack: LXD containers and VMs have their own, so nothing inside them (a tenant's nginx, for
 example) sees any of it. It only matters if the host itself runs other software that marks packets or uses policy
 routing (a Kubernetes network plugin, `wg-quick` with a full tunnel, another transparent proxy), or that relies on
-`tcp_migrate_req` being off; check that mark `0x4852` and table `18514` are free there.
+those sysctls being off; check that mark `0x4852` and table `18514` are free there.
 
 **Tenants on the same bridge cannot reach each other through the shared address.** A container calling another
 tenant's domain reaches the proxy, which connects to the other container from the caller's own IP. That container
@@ -330,10 +331,11 @@ keep it. A peer that vanishes is detected by TCP keepalive after about 7 minutes
   get through. Until a flow is confirmed, its backend's packets reach the client only up to three times the bytes
   the client sent (QUIC's anti-amplification rule, RFC 9000 §8.1), so a spoofed Initial cannot turn the proxy's
   address into a reflector. Compliant QUIC servers, nginx included, stay within this on their own; it only stops
-  one that does not, and `hostroute status` shows the bytes it held back. A spoofed Initial cannot take a
-  connection away either: a confirmed flow keeps its client's address and packets whatever Initials arrive from
-  that address. A new connection from it (a reused port) is served beside the old one and takes the address over
-  when it is confirmed itself.
+  one that does not, and `hostroute status` shows the bytes it held back. The one exception is a new flow from an
+  address that already has a confirmed one to the same backend: that address is proven, and holding packets back
+  would stall the confirmed connection. A spoofed Initial cannot take a connection away either: a confirmed flow
+  keeps its client's address and packets whatever Initials arrive from that address. A new connection from it (a
+  reused port) is served beside the old one and takes the address over when it is confirmed itself.
 - **Exhaustion:** each worker gets an equal share of the file descriptor limit (`LimitNOFILE`). At its share it
   resets new connections and drops new QUIC flows, and logs that it is at the limit. A connection is refused at
   the door; it never fails halfway because a pipe or backend socket could not be opened.
@@ -495,10 +497,13 @@ failed, which monitoring sees. It needs the `openssl` command, and costs one TLS
 - **One QUIC connection per client address at a time.** A client that runs two connections from one UDP socket
   keeps only one of them: while the first is in use the second's packets are dropped, and once the second is
   established the first ends. Browsers and common HTTP/3 clients open a socket per connection.
-- **Backends must use QUIC connection IDs** (not zero-length ones), as nginx, Caddy, HAProxy and the common QUIC
+- **QUIC on a host with several public IPs:** a client that reaches the same backend through two of them from the
+  same source IP and port can lose the first connection. Clients, and the NATs in front of them, rarely do this.
+- **Backends must use QUIC connection IDs** of at least 4 bytes, as nginx, Caddy, HAProxy and the common QUIC
   libraries do by default. The proxy tells a client's connections apart, and a real client from a spoofed
   address, by the ID the backend chose. QUIC to a backend without one is not relayed beyond the first packets,
-  and its clients fall back to TCP. A client's first packet must likewise carry an ID of at least 8 bytes, as
+  and its clients fall back to TCP; IDs of 1 to 3 bytes are relayed, but two connections can be mistaken for each
+  other. A client's first packet must likewise carry an ID of at least 8 bytes, as
   QUIC requires; shorter ones are dropped.
 - **UDP source addresses are taken as they arrive**, and the backend sees them as the client's. Packets from
   outside claiming one of your own internal addresses as source are a matter for the firewall or router in front

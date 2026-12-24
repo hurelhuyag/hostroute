@@ -528,6 +528,13 @@ impl Worker {
 
     /// Backend -> client.
     pub(crate) fn udp_flow_event(&mut self, idx: usize, generation: u32) {
+        let Some(Entry::Udp(f)) = self.slab.get(idx, generation) else { return };
+        // A challenger to the same backend as the standing flow has a socket with the same two addresses, and the
+        // kernel hands the backend's packets for both flows to the newer one.
+        let shares_backend = f.challenger
+            && self.flows.get(&f.key).is_some_and(
+                |&(i, g)| matches!(self.slab.get(i, g), Some(Entry::Udp(standing)) if standing.target == f.target),
+            );
         let Some(Entry::Udp(f)) = self.slab.get_mut(idx, generation) else { return };
         let State::Up { backend, check } = &mut f.state else { return };
         let from = backend.raw();
@@ -566,8 +573,10 @@ impl Worker {
                     // may send it at most three times what it received from it, or a spoofed source would make this
                     // proxy's address a reflector. Compliant QUIC servers stay within this by themselves (it is the
                     // same bytes they count); this only stops one that does not. Whole datagrams that fit go out.
+                    // Not so where the standing flow's packets arrive here too: its client proved this address, and
+                    // holding them back would let a spoofed Initial stall its connection.
                     let mut len = d.len;
-                    if *check != Check::Confirmed {
+                    if *check != Check::Confirmed && !shares_backend {
                         let allowed = (AMPLIFICATION * f.to_backend).saturating_sub(f.to_client) as usize;
                         if len > allowed {
                             len = allowed / d.seg * d.seg;

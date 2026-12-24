@@ -79,6 +79,28 @@ for _ in range(200):
 "
 check "200 refused connections leave no TIME_WAIT on the proxy" "0" sh -c "echo \$((\$(ss -Htan state time-wait '( sport = :443 or sport = :80 )' | wc -l) - $TW0))"
 
+# A client that closes first leaves the proxy's connection to the backend in TIME_WAIT, holding one of the host's
+# source ports for that client and backend for a minute. Those ports must be usable again long before that, or a busy
+# client address (CGNAT, a load test) runs out of them and is refused. 500 ports here, all used twice.
+PORTS=$(sysctl -n net.ipv4.ip_local_port_range)
+sysctl -qw net.ipv4.ip_local_port_range="40000 40499"
+check "source ports of finished connections are used again (1000 connections, 500 ports)" "1000 answered" \
+    in_client python3 -c '
+import http.client, time
+answered = 0
+for i in range(1000):
+    if i == 500:
+        time.sleep(2)  # the kernel reuses a TIME_WAIT port once it is a second old
+    c = http.client.HTTPConnection("198.51.100.1", 80, timeout=5)
+    try:
+        c.request("GET", "/", headers={"Host": "www.example.test"})
+        answered += c.getresponse().read().startswith(b"peer=")
+    except (OSError, http.client.HTTPException):
+        pass
+    c.close()
+print(answered, "answered")'
+sysctl -qw net.ipv4.ip_local_port_range="$PORTS"
+
 N=300000000
 check "300 MB download over tls (splice path)" "$(pattern_sha $N)" bash -c \
     "ip netns exec client $CURL https://www.example.test/big?n=$N | python3 -c 'import sys,hashlib;d=sys.stdin.buffer.read();print(len(d),hashlib.sha256(d).hexdigest())'"
@@ -107,6 +129,15 @@ check "quic 20 MB transfer" "$(pattern_sha 20000000)" \
     in_client python3 /work/tests/e2e/quic_client.py 198.51.100.1 quic.example.test "big 20000000"
 in_client python3 /work/tests/e2e/quic_client.py 198.51.100.1 nope.example.test peer > /dev/null 2>&1 \
     && fail "quic unknown SNI is dropped" || pass "quic unknown SNI is dropped"
+# A spoofed Initial opens a flow of its own beside the client's. Naming the same backend, its socket has the same
+# addresses as the client's own flow, and the kernel hands it that flow's packets too: they must still get through.
+SPOOFED="python3 /work/tests/e2e/quic_spoofed.py 198.51.100.1 198.51.100.2 quic.example.test"
+check "quic: a spoofed Initial for another backend leaves a quiet connection alone" "answered" \
+    in_client $SPOOFED api.example.test
+check "quic: a spoofed Initial for the same name leaves a quiet connection alone" "answered" \
+    in_client $SPOOFED quic.example.test
+check "quic: a spoofed Initial for another name of the backend leaves a quiet connection alone" "answered" \
+    in_client $SPOOFED example.test
 
 # Hot reload while a slow download is running on the old mapping.
 in_client $CURL --limit-rate 4M -o /tmp/sni/slow https://www.example.test/big?n=20000000 &

@@ -38,6 +38,10 @@ EOF
     # Hand connections still queued on a closing listener to the remaining ones (kernel 5.14+), so a restart
     # with an overlapping new process drops nothing.
     sysctl -qw net.ipv4.tcp_migrate_req=1 || true
+    # Connections to backends take a source port of this host per client IP. One whose client closed first keeps its
+    # port in TIME_WAIT for a minute; let new connections use it again after a second, or a busy client address runs
+    # out of ports and is refused.
+    sysctl -qw net.ipv4.tcp_tw_reuse=1 || true
     ;;
 down)
     nft delete table inet hostroute 2>/dev/null || true

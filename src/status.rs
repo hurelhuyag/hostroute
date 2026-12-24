@@ -245,7 +245,6 @@ pub fn merge(snapshots: &[Snapshot]) -> (Stats, Gauges) {
     (stats, gauges)
 }
 
-/// The report `hostroute status` prints.
 /// Lays out a report from `render` for the screen it is shown on. A tab marks the rows that end in a list of names
 /// (and where it starts): like a process list in `top`, such a row stays one line, cut at `width` columns, however
 /// many names it has. Without a width (output not to a terminal) every name stays.
@@ -267,6 +266,7 @@ pub fn fit(report: &str, width: Option<usize>) -> String {
     out
 }
 
+/// The report `hostroute status` prints.
 pub fn render(info: &Info, stats: &Stats, g: &Gauges) -> String {
     let mut out = String::new();
     let o = &mut out;
