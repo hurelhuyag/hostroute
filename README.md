@@ -147,12 +147,35 @@ refuse rather than edit a file that routes nothing yet.
 ### Network requirements
 
 Backends receive connections from the client's IP, so **their replies must route back through the proxy
-host**. This holds when the proxy runs on the host the backends live on:
+host**. This holds when that host is their default gateway, as it is for containers and VMs on a bridge the host
+routes for. It does not for a VM bridged to the physical network, whose gateway is the provider's router.
 
 - **LXD containers on a bridge (`lxdbr0`)**: the host is their gateway. Point mappings at the container IPs.
 - **Docker Swarm (also inside LXD)**: publish ports with `mode: host`. The default ingress routing mesh
   rewrites the source address, so the real client IP would be lost. Point the mapping at the node, i.e. the
   LXD container IP. Replies go back through Docker's NAT, then the node's default route, to the proxy host.
+
+**A tenant with more than one route** (a second network interface, a public IP of its own, a VPN) must make sure
+that replies to visitors leave through the proxy host. If they take another gateway, connections to its sites time
+out, although the server is running and reachable from the host. To check, inside the container or VM, with the IP
+from the mapping file:
+
+```sh
+ip route get 1.1.1.1 from 10.0.50.2      # "via" must show the proxy host's address on the bridge
+```
+
+The simplest fix is a default route through the proxy host. If the default route must stay on the other gateway,
+send only what comes from the mapped IP through the proxy host (here `10.0.50.1`):
+
+```sh
+ip rule add from 10.0.50.2 lookup 100
+ip route add default via 10.0.50.1 table 100
+```
+
+These commands last until a reboot or a network restart; make them permanent in the tenant's network configuration
+(`routing-policy` and `routes` in netplan). They are not enough for a web server in a Docker container inside the
+tenant: its replies are routed before Docker's NAT gives them the mapped IP, so the rule does not match them, and
+the check above does not show it. Use the default route there. A mapped IPv6 address needs the same with `ip -6`.
 
 `contrib/hostroute-routing.sh` (run as root by the systemd unit before start and after stop) delivers replies
 addressed to client IPs to the proxy's sockets instead of forwarding them. It changes exactly this on the host:
@@ -198,18 +221,23 @@ Each tenant's backend should:
   browsers may reuse an HTTP/2 or HTTP/3 connection for another name (see [Limits](#limits)).
 - **Present a certificate covering only the names mapped to it.** `hostroute check` verifies this (see
   [Certificate check](#certificate-check)).
-- **Read the visitor's IP from the connection** (`$remote_addr` in nginx), and pass it on to the application behind
-  it in `X-Real-IP` / `X-Forwarded-For`. There is no PROXY protocol header and no `real_ip` configuration to set up.
+- **Read the visitor's IP from the connection** (`$remote_addr` in nginx, `{remote_host}` in Caddy), and pass it on to
+  the application behind it in `X-Real-IP` / `X-Forwarded-For`. There is no PROXY protocol header, and no `real_ip`
+  or `trusted_proxies` configuration to set up.
 - **Have both an IPv4 and an IPv6 address**, so every visitor's IP is preserved (see [Limits](#limits)).
 - **Accept connections promptly**: a backend slow to accept is the weak spot under a slow-client flood (see
   [Hostile traffic](#hostile-traffic)).
 
-A tenant whose site is `www.example.com`, with the bare `example.com` redirecting to it (its mapping line:
-`example.com,www.example.com 10.0.50.2`), using nginx in front of its application:
+The examples below, for [nginx](#nginx) and [Caddy](#caddy), are for a tenant whose site is `www.example.com`, with
+the bare `example.com` redirecting to it (its mapping line: `example.com,www.example.com 10.0.50.2`) and the
+application listening on `127.0.0.1:8080`.
+
+### nginx
 
 ```nginx
-# Every name this backend does not serve is refused: an unknown TLS name at the handshake, and a request for
-# another host with 421, also later on an open connection.
+# A safety net, not used in normal traffic: hostroute only sends connections opened for this backend's own names.
+# Should a client ask for some other host later on such a connection, the correct answer is 421. A TLS handshake
+# for an unknown name is refused.
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
@@ -278,6 +306,43 @@ Checked with nginx 1.28:
   `:authority` on an HTTP/2 connection.
 - A TLS handshake for an unknown name is refused.
 
+### Caddy
+
+The whole `Caddyfile`. Caddy gets and renews the certificates by itself, one per name, through hostroute; HTTP/2,
+HTTP/3 and IPv6 are on by default.
+
+```caddy
+# A safety net, not used in normal traffic: hostroute only sends connections opened for this backend's own names.
+# Should a client ask for some other host later on such a connection, the correct answer is 421 (Caddy's default is
+# an empty 200).
+http://, https:// {
+	respond 421
+}
+
+# Plain HTTP, both names: to the site, over HTTPS.
+http://example.com, http://www.example.com {
+	redir https://www.example.com{uri} 301
+}
+
+# The bare domain over HTTPS: to the site.
+example.com {
+	redir https://www.example.com{uri} 301
+}
+
+# The site.
+www.example.com {
+	reverse_proxy 127.0.0.1:8080 {
+		# The visitor's own IP (hostroute is transparent). Caddy sets Host, X-Forwarded-For and X-Forwarded-Proto
+		# by itself.
+		header_up X-Real-IP {remote_host}
+	}
+}
+```
+
+Checked with Caddy 2.11: everything listed for nginx above, the 421 also on an open HTTP/3 connection, and
+certificates issued through hostroute by both the HTTP and the TLS challenge (against Let's Encrypt's test server,
+Pebble).
+
 ## How it works
 
 - One event loop per CPU, pinned. Each has its own `SO_REUSEPORT` listeners, steered by `SO_INCOMING_CPU`.
@@ -326,16 +391,17 @@ keep it. A peer that vanishes is detected by TCP keepalive after about 7 minutes
     `max-handshakes`.
 - **Spoofed QUIC:** Initial keys are public, so a spoofed source can open a flow. A new flow therefore stays
   unconfirmed until the client sends a packet addressed to the connection ID the backend chose, which only a
-  client that really receives the backend's replies knows. Unconfirmed flows live 10 s. Each worker keeps at
-  most 2048 unconfirmed and 1024 incomplete flows, evicting the oldest, so under a flood real clients still
-  get through. Until a flow is confirmed, its backend's packets reach the client only up to three times the bytes
-  the client sent (QUIC's anti-amplification rule, RFC 9000 §8.1), so a spoofed Initial cannot turn the proxy's
-  address into a reflector. Compliant QUIC servers, nginx included, stay within this on their own; it only stops
-  one that does not, and `hostroute status` shows the bytes it held back. The one exception is a new flow from an
-  address that already has a confirmed one to the same backend: that address is proven, and holding packets back
-  would stall the confirmed connection. A spoofed Initial cannot take a connection away either: a confirmed flow
-  keeps its client's address and packets whatever Initials arrive from that address. A new connection from it (a
-  reused port) is served beside the old one and takes the address over when it is confirmed itself.
+  client that really receives the backend's replies knows (or one the backend's owner tells, see
+  [Limits](#limits)). Unconfirmed flows live 10 s. Each worker keeps at most 2048 unconfirmed and 1024 incomplete
+  flows, evicting the oldest, so under a flood real clients still get through. Until a flow is confirmed, its
+  backend's packets reach the client only up to three times the bytes the client sent (QUIC's anti-amplification
+  rule, RFC 9000 §8.1), so a spoofed Initial cannot turn the proxy's address into a reflector. Compliant QUIC
+  servers, nginx included, stay within this on their own; it only stops one that does not, and `hostroute status`
+  shows the bytes it held back. The one exception is a new flow from an address that already has a confirmed one
+  to the same backend: that address is proven, and holding packets back would stall the confirmed connection. A
+  spoofed Initial alone cannot take a connection away either: a confirmed flow keeps its client's address and
+  packets whatever Initials arrive from that address. A new connection from it (a reused port) is served beside
+  the old one and takes the address over when it is confirmed itself.
 - **Exhaustion:** each worker gets an equal share of the file descriptor limit (`LimitNOFILE`). At its share it
   resets new connections and drops new QUIC flows, and logs that it is at the limit. A connection is refused at
   the door; it never fails halfway because a pipe or backend socket could not be opened.
@@ -344,11 +410,13 @@ keep it. A peer that vanishes is detected by TCP keepalive after about 7 minutes
   connections or the timers of its worker.
 - **Memory:** every queue is bounded, including what an unfinished QUIC handshake may buffer (16 KB, 256 CRYPTO
   fragments). Timer queues drop entries of finished flows once they exceed twice the number that can be live.
-- **Plain HTTP is routed at the `Host` line**, usually the first header, so large header blocks (big cookies)
-  are neither waited for nor scanned. Up to that line, anything a backend could read differently than the proxy
-  is refused, not guessed at: whitespace before a header colon, folded header lines (including a folded `Host`
-  value), an invalid host, or a request line naming another host than `Host`. Headers after `Host`, and later
-  requests on the same connection, are the backend's to judge: hostroute routes connections, not requests.
+- **Plain HTTP is routed at the `Host` line**, usually the first header, so large header blocks (big cookies) are
+  neither waited for nor scanned. Up to that line, what backends are known to read differently than the proxy is
+  refused, not guessed at: whitespace before a header colon, folded header lines (including a folded `Host`
+  value), an invalid host, or a request line naming another host than `Host`. The proxy does not validate the rest
+  of the request: a carriage return in the middle of a line, for one, is passed on, for the backend to reject.
+  Headers after `Host`, and later requests on the same connection, are the backend's to judge: hostroute routes
+  connections, not requests.
 
 hostroute routes by the name the client asks for; it does not authenticate or authorize anyone. Put an
 internal service in the mapping file only if its backend does its own access control.
@@ -502,9 +570,17 @@ failed, which monitoring sees. It needs the `openssl` command, and costs one TLS
 - **Backends must use QUIC connection IDs** of at least 4 bytes, as nginx, Caddy, HAProxy and the common QUIC
   libraries do by default. The proxy tells a client's connections apart, and a real client from a spoofed
   address, by the ID the backend chose. QUIC to a backend without one is not relayed beyond the first packets,
-  and its clients fall back to TCP; IDs of 1 to 3 bytes are relayed, but two connections can be mistaken for each
-  other. A client's first packet must likewise carry an ID of at least 8 bytes, as
-  QUIC requires; shorter ones are dropped.
+  and its clients fall back to TCP. IDs of 1 to 3 bytes are relayed, but are short enough to match by chance: a
+  client's (encrypted) packets can then reach another tenant's backend, and its connection ends. A client's first
+  packet must likewise carry an ID of at least 8 bytes, as QUIC requires; shorter ones are dropped.
+- **A hostile tenant can end another tenant's quiet QUIC connections.** Its backend chooses the connection ID that
+  confirms a new flow, so it can tell that ID to an accomplice who sends packets with a visitor's address. The
+  proxy then takes the visitor to have opened a new connection, to the hostile tenant. The visitor's old
+  connection ends and the browser opens another; packets it still sends on the old one can reach the hostile
+  tenant, encrypted with keys that tenant does not have. It takes a network that lets spoofed packets out, the
+  visitor's exact IP and port, and a connection quiet for at least 2 s. The proxy cannot rule it out: QUIC
+  encrypts the connection IDs agreed on later, so it cannot always tell which connection a packet belongs to. TCP
+  is not affected.
 - **UDP source addresses are taken as they arrive**, and the backend sees them as the client's. Packets from
   outside claiming one of your own internal addresses as source are a matter for the firewall or router in front
   (ingress filtering, reverse-path filtering), like every spoofed packet.
@@ -519,8 +595,8 @@ failed, which monitoring sees. It needs the `openssl` command, and costs one TLS
   verifies this (see [Certificate check](#certificate-check)). Every backend must also answer
   `421 Misdirected Request` for hosts it doesn't serve, on every request: that stops a coalesced browser request
   (the browser retries on a new connection, which the proxy routes correctly), and a client that sends another
-  tenant's `Host` on a second request of a plain-HTTP or TLS keep-alive connection. With nginx, a catch-all server
-  does it; see [Recommended backend setup](#recommended-backend-setup).
+  tenant's `Host` on a second request of a plain-HTTP or TLS keep-alive connection. A catch-all server or
+  site block does it; see [Recommended backend setup](#recommended-backend-setup).
 - **Upgrading** with `systemctl restart` stops accepting new connections until the old process has drained (its
   open connections finished, or `TimeoutStopSec`, 60 s, passed) and the new one has started. Settings and
   mappings changes need no restart.
